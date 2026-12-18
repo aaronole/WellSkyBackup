@@ -202,10 +202,21 @@ if(typeof document!=='undefined')(()=>{
    case 'complete':return 'Completed';case 'payroll_only':return 'Payroll only / no billing';case 'clear_completion':return 'Completion cleared';case 'restore':return 'Restored';default:return c.action;}}
  function renderLog(){const rejects=new Map(st.view.rejected.map(x=>[x.change.changeId,x.reason]));const all=[...st.view.applied,...st.view.rejected.map(x=>x.change)].sort((a,b)=>b.ts.localeCompare(a.ts));
    $('logTable').innerHTML='<thead><tr><th>When</th><th>By</th><th>Record</th><th>Client</th><th>Change</th><th>Result</th></tr></thead><tbody>'+all.map(c=>`<tr><td>${esc(new Date(c.ts).toLocaleString())}</td><td>${esc(c.by||'')}</td><td>${c.clientId?'Client C'+c.clientId:'Shift #'+c.shiftId}</td><td>${esc(nameC(c.clientId||st.base.shifts.get(c.shiftId)?.clientId))}</td><td>${esc(description(c))}</td><td>${esc(rejects.get(c.changeId)||'Applied')}</td></tr>`).join('')+'</tbody>';}
- function conflicts(id,cg,start,end){return cg==null?[\]:[...st.view.shifts.values()].filter(s=>s.id!==id&&!st.view.inactive.has(s.clientId)&&s.caregiverId===cg&&group(s)!=='cancelled'&&s.start<end&&s.end>start);}
- function warning(){const s=st.view.shifts.get(st.editing);if(!s)return;const cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
+function conflicts(id, cg, start, end) {
+  if (cg == null) return [];
+
+  return [...st.view.shifts.values()].filter(s =>
+    s.id !== id &&
+    !st.view.inactive.has(s.clientId) &&
+    s.caregiverId === cg &&
+    group(s) !== 'cancelled' &&
+    s.start < end &&
+    s.end > start
+  );
+}
+function warning(){const s=st.view.shifts.get(st.editing);if(!s)return;const cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
    const hits=conflicts(s.id,cg,a,b);$('editWarn').textContent=[!canEdit()?'Connect GitHub and upload the team baseline to edit.':'',a&&b&&b<=a?'End must be after start.':'',hits.length?`⚠ Caregiver overlaps ${hits.map(x=>'#'+x.id).join(', ')}`:''].filter(Boolean).join(' ');}
- function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;if(st.view.inactive.has(s.clientId)){status('This client is deactivated.');return;}st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
+function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;if(st.view.inactive.has(s.clientId)){status('This client is deactivated.');return;}st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
    $('editTitle').textContent=`Shift #${id} · ${nameC(s.clientId)}`;$('editInfo').textContent=`${fmtRange(s)} · ${s.status}${s.completion?' · '+s.completion:''}`;
    $('editCaregiver').innerHTML='<option value="">— Unassigned —</option>'+[...st.base.caregivers.values()].map(g=>`<option value="${g.id}" ${g.id===s.caregiverId?'selected':''}>${esc(g.name)} (CG${g.id})</option>`).join('');
    $('editStart').value=s.start;$('editEnd').value=s.end;
