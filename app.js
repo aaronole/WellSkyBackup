@@ -2,8 +2,8 @@
 /* Stonebridge offline-first scheduler. No PHI is sent to GitHub by this app.
    Public edit metadata is NOT anonymous or automatically HIPAA-compliant. */
 const Core = (() => {
-  const ACTIONS = ['assign','unassign','reschedule','shift_time','cancel','cancel_caregiver','cancel_client','restore','complete','payroll_only','clear_completion'];
-  const KEYS = new Set(['v','changeId','ts','by','baseline','action','shiftId','caregiverId','start','end','startDelta','endDelta']);
+  const ACTIONS = ['assign','unassign','reschedule','shift_time','cancel','cancel_caregiver','cancel_client','restore','complete','payroll_only','clear_completion','deactivate_client','reactivate_client'];
+  const KEYS = new Set(['v','changeId','ts','by','baseline','action','shiftId','clientId','caregiverId','start','end','startDelta','endDelta']);
   const pad = n => String(n).padStart(2,'0');
   const norm = s => String(s||'').trim().replace(/\s+/g,' ');
   function parseCSV(text) {
@@ -40,7 +40,10 @@ const Core = (() => {
     if(c.v!==1||!/^[a-f0-9]{16}$/.test(c.changeId||'')||!/^[a-f0-9]{12}$/.test(c.baseline||''))return 'invalid metadata';
     if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(c.ts||''))return 'invalid timestamp';
     if(c.by!==undefined&&!/^[a-zA-Z0-9-]{1,39}$/.test(c.by))return 'invalid author';
-    if(!ACTIONS.includes(c.action)||!Number.isInteger(c.shiftId)||!b.shifts.has(c.shiftId))return 'invalid action/shift';
+    if(!ACTIONS.includes(c.action))return 'invalid action';
+    if(c.action==='deactivate_client'||c.action==='reactivate_client'){ // Client-level events store only the numeric client ID.
+      if(!Number.isInteger(c.clientId)||!b.clients.has(c.clientId)||c.shiftId!==undefined)return 'invalid client';
+    }else if(!Number.isInteger(c.shiftId)||!b.shifts.has(c.shiftId)||c.clientId!==undefined)return 'invalid action/shift';
     if(c.action==='assign'){if(!Number.isInteger(c.caregiverId)||!b.caregivers.has(c.caregiverId))return 'invalid caregiver';}
     else if(c.caregiverId!==undefined)return 'unexpected caregiver';
     if(c.action==='shift_time'){
@@ -50,10 +53,13 @@ const Core = (() => {
       if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(c.start||'')||!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(c.end||'')||c.end<=c.start)return 'invalid legacy times';
     }else if(['start','end','startDelta','endDelta'].some(k=>c[k]!==undefined))return 'unexpected time data';
     return null;}
-  function applyChanges(b,changes,tag){const shifts=new Map([...b.shifts].map(([id,s])=>[id,{...s,edited:false}]));const history=new Map(),applied=[],rejected=[],seen=new Set();
+  function applyChanges(b,changes,tag){const shifts=new Map([...b.shifts].map(([id,s])=>[id,{...s,edited:false}]));const history=new Map(),applied=[],rejected=[],seen=new Set(),inactive=new Set();
     for(const c of [...changes].sort((a,b)=>(a.ts||'').localeCompare(b.ts||'')||(a.changeId||'').localeCompare(b.changeId||''))){
       if(seen.has(c.changeId))continue;seen.add(c.changeId);let err=validateChange(c,b)||(c.baseline!==tag?'wrong CSV baseline':null);
-      if(err){rejected.push({change:c,reason:err});continue;}const s=shifts.get(c.shiftId),cancelled=statusGroup(s)==='cancelled';
+      if(err){rejected.push({change:c,reason:err});continue;}
+      if(c.action==='deactivate_client'){inactive.add(c.clientId);applied.push(c);continue;}
+      if(c.action==='reactivate_client'){inactive.delete(c.clientId);applied.push(c);continue;}
+      const s=shifts.get(c.shiftId),cancelled=statusGroup(s)==='cancelled';
       switch(c.action){
         case 'assign':if(cancelled)err='cancelled shift';else{s.caregiverId=c.caregiverId;s.status='Scheduled';s.completion=null;}break;
         case 'unassign':if(cancelled)err='cancelled shift';else{s.caregiverId=null;s.status='Open Shift';s.completion=null;}break;
@@ -68,7 +74,7 @@ const Core = (() => {
         case 'clear_completion':s.completion=null;break;
       }
       if(err){rejected.push({change:c,reason:err});continue;}s.edited=true;if(!history.has(s.id))history.set(s.id,[]);history.get(s.id).push(c);applied.push(c);
-    }return {shifts,history,applied,rejected};}
+    }return {shifts,history,applied,rejected,inactive};}
   function conflicts(shifts){const by=new Map(),bad=new Set();for(const s of shifts.values()){if(s.caregiverId==null||statusGroup(s)==='cancelled')continue;if(!by.has(s.caregiverId))by.set(s.caregiverId,[]);by.get(s.caregiverId).push(s);}
     for(const arr of by.values()){arr.sort((a,b)=>a.start.localeCompare(b.start));for(let i=0;i<arr.length;i++)for(let j=i+1;j<arr.length&&arr[j].start<arr[i].end;j++){bad.add(arr[i].id);bad.add(arr[j].id);}}return bad;}
   return {parseCSV,buildBaseline,validateChange,applyChanges,conflicts,toDate,dateKey,sunday,addMinutes,diffMinutes,statusGroup,pad};
@@ -94,7 +100,7 @@ const GH=(()=>{let cfg={owner:'',repo:'',branch:'main',baselineHash:'',pollSecon
       try{out.push(JSON.parse(txt));}catch(_){ }}}
     await Promise.all(Array.from({length:6},worker));return out;}
   async function commitChange(c){const filename=`changes/${c.ts.replace(/[:.]/g,'-')}-${c.changeId}.json`;
-    return api(`${path()}/contents/${filename}`,{method:'PUT',body:JSON.stringify({message:`Shift ${c.shiftId}: ${c.action}`,content:b64(JSON.stringify(c,null,2)+'\n'),branch:cfg.branch})});}
+    return api(`${path()}/contents/${filename}`,{method:'PUT',body:JSON.stringify({message:c.clientId?`Client ${c.clientId}: ${c.action}`:`Shift ${c.shiftId}: ${c.action}`,content:b64(JSON.stringify(c,null,2)+'\n'),branch:cfg.branch})});}
   async function setBaseline(hash){const old=await api(`${path()}/contents/config.json?ref=${encodeURIComponent(cfg.branch)}`),data={...JSON.parse(unb64(old.content)),baselineHash:hash};
     await api(`${path()}/contents/config.json`,{method:'PUT',body:JSON.stringify({message:'Set team baseline fingerprint',content:b64(JSON.stringify(data,null,2)+'\n'),sha:old.sha,branch:cfg.branch})});cfg.baselineHash=hash;}
   return {loadConfig,connect,disconnect,listChanges,commitChange,setBaseline,get cfg(){return cfg;},get connected(){return !!token;},get login(){return login;}};
@@ -110,7 +116,7 @@ if(typeof document!=='undefined')(()=>{
  const fmtRange=s=>`${fmtDate(Core.toDate(s.start))} ${fmtTime(s.start)}–${s.end.slice(0,10)!==s.start.slice(0,10)?fmtDate(Core.toDate(s.end))+' ':''}${fmtTime(s.end)}`;
  const canEdit=()=>GH.connected&&!!GH.cfg.baselineHash&&st.hash===GH.cfg.baselineHash;
  function banner(html){$('banner').hidden=!html;$('banner').innerHTML=html||'';}
- function recompute(){st.view=Core.applyChanges(st.base,st.changes,st.tag);st.bad=Core.conflicts(st.view.shifts);}
+ function recompute(){st.view=Core.applyChanges(st.base,st.changes,st.tag);st.bad=Core.conflicts(new Map([...st.view.shifts].filter(([,s])=>!st.view.inactive.has(s.clientId))));}
  function chrome(){ $('connectBtn').textContent=GH.connected?`GitHub: ${GH.login}`:'Connect GitHub';$('syncBtn').disabled=!st.base;
    if(!st.base)return;if(!GH.cfg.owner||!GH.cfg.repo)return banner('Configure repository owner and name in config.json. Viewing only.');
    if(!GH.cfg.baselineHash)return banner(`No baseline set. <button id="setBaseBtn" class="btn" ${GH.connected?'':'disabled'}>Set uploaded CSV as team baseline</button>`);
@@ -133,17 +139,35 @@ if(typeof document!=='undefined')(()=>{
  $('connectForm').addEventListener('submit',async e=>{e.preventDefault();try{await GH.connect($('tokenInput').value);$('tokenInput').value='';$('connectDlg').close();await sync();}catch(err){GH.disconnect();$('connectMsg').textContent=err.message;}});
  document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{st.tab=b.dataset.tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));render();}));
  function render(){if(!st.base||!st.view)return;const people=st.tab==='clients'||st.tab==='caregivers';$('peopleView').hidden=!people;$('openView').hidden=st.tab!=='open';$('logView').hidden=st.tab!=='log';
+   $('deactivatedFilter').hidden=st.tab!=='clients';
    if(people){renderList();renderProfile();renderWeek();}else if(st.tab==='open')renderOpen();else renderLog();}
- function renderList(){const src=st.tab==='clients'?st.base.clients:st.base.caregivers,q=$('search').value.toLowerCase();const arr=[...src.values()].filter(p=>[p.name,p.id,p.city,p.address,p.home,p.mobile].join(' ').toLowerCase().includes(q));
-   if(st.sel[st.tab]==null&&arr.length)st.sel[st.tab]=arr[0].id;
-   $('peopleList').innerHTML=arr.map(p=>`<li tabindex="0" data-id="${p.id}" class="${st.sel[st.tab]===p.id?'sel':''}"><span>${esc(p.name)}</span><span class="id">${st.tab==='clients'?'C':'CG'}${p.id}</span></li>`).join('');}
+ function renderList(){const src=st.tab==='clients'?st.base.clients:st.base.caregivers,q=$('search').value.toLowerCase();const isOff=p=>st.tab==='clients'&&st.view.inactive.has(p.id);
+   const arr=[...src.values()].filter(p=>(!isOff(p)||$('showDeactivated').checked)&&[p.name,p.id,p.city,p.address,p.home,p.mobile].join(' ').toLowerCase().includes(q));
+   if(!arr.some(p=>p.id===st.sel[st.tab]))st.sel[st.tab]=arr.length?arr[0].id:null;
+   $('peopleList').innerHTML=arr.map(p=>`<li tabindex="0" data-id="${p.id}" class="${st.sel[st.tab]===p.id?'sel':''}${isOff(p)?' deactivated':''}"><span>${esc(p.name)}${isOff(p)?' (Inactive)':''}</span><span class="id">${st.tab==='clients'?'C':'CG'}${p.id}</span></li>`).join('');}
  $('search').addEventListener('input',renderList);
+ $('showDeactivated').addEventListener('change',()=>render());
  function pick(e){const li=e.target.closest('[data-id]');if(!li)return;st.sel[st.tab]=Number(li.dataset.id);render();}
  $('peopleList').addEventListener('click',pick);$('peopleList').addEventListener('keydown',e=>{if(e.key==='Enter')pick(e);});
- function personShifts(){const key=st.tab==='clients'?'clientId':'caregiverId';return [...st.view.shifts.values()].filter(s=>s[key]===st.sel[st.tab]);}
+ function personShifts(){const key=st.tab==='clients'?'clientId':'caregiverId';return [...st.view.shifts.values()].filter(s=>s[key]===st.sel[st.tab]&&!st.view.inactive.has(s.clientId));}
  function renderProfile(){const id=st.sel[st.tab];if(!id){$('profile').innerHTML='';return;}const p=(st.tab==='clients'?st.base.clients:st.base.caregivers).get(id);if(!p)return;
    const active=personShifts().filter(s=>group(s)!=='cancelled');const fields=st.tab==='clients'?[['Address',[p.address,p.address2,p.city,p.state,p.zip].filter(Boolean).join(', ')],['Home',p.home],['Mobile',p.mobile],['Work',p.work],['Email',p.email]]:[];
-   $('profile').innerHTML=`<div class="profile"><h2>${esc(p.name)} <span class="muted">${st.tab==='clients'?'C':'CG'}${id}</span></h2><div class="grid">${fields.map(([k,v])=>`<div><b>${k}:</b> ${esc(v||'—')}</div>`).join('')}<div><b>Active shifts:</b> ${active.length}</div></div></div>`;}
+   const inactive=st.tab==='clients'&&st.view.inactive.has(id);
+   const actions=st.tab==='clients'
+     ?`<button id="toggleClientBtn" type="button" class="btn ${inactive?'':'danger'}" ${canEdit()?'':'disabled'}>${inactive?'Reactivate Client':'Deactivate Client'}</button>`
+     :`<button id="printScheduleBtn" type="button" class="btn primary">Print Schedule</button>`;
+   $('profile').innerHTML=`<div class="profile"><h2>${esc(p.name)} <span class="muted">${st.tab==='clients'?'C':'CG'}${id}</span>${inactive?' <span class="notice">INACTIVE</span>':''}</h2><div class="grid">${fields.map(([k,v])=>`<div><b>${k}:</b> ${esc(v||'—')}</div>`).join('')}<div><b>Active shifts:</b> ${active.length}</div></div><div class="profile-actions">${actions}</div>${inactive?'<p class="muted">This client is hidden from schedules and Open Shifts. Reactivate to show their visits again.</p>':''}</div>`;}
+ $('profile').addEventListener('click',async e=>{
+   if(e.target.id==='printScheduleBtn'){printSchedule();return;}
+   if(e.target.id!=='toggleClientBtn'||!canEdit())return;
+   const id=st.sel.clients,client=st.base.clients.get(id),inactive=st.view.inactive.has(id);if(!client)return;
+   if(inactive){if(!confirm(`Reactivate ${client.name}? Their visits will show on the schedule and Open Shifts again.`))return;}
+   else{
+     if(!confirm(`Do you really want to deactivate ${client.name}?\n\nThis hides ALL of their shifts (including assigned visits) from every scheduler's view.\nIt does NOT cancel visits in WellSky or notify caregivers.`))return;
+     if(prompt(`Type DEACTIVATE to confirm deactivating ${client.name}:`)!=='DEACTIVATE'){status('Deactivation cancelled.');return;}
+   }
+   try{await push([make(inactive?'reactivate_client':'deactivate_client',{clientId:id},true)]);}catch(err){status('Client update failed: '+err.message);}
+ });
  function weekDays(){return Array.from({length:7},(_,i)=>{const d=new Date(st.week);d.setDate(d.getDate()+i);return d;});}
  function setWeek(n){st.week.setDate(st.week.getDate()+7*n);render();}
  $('prevWeek').addEventListener('click',()=>setWeek(-1));$('nextWeek').addEventListener('click',()=>setWeek(1));
@@ -160,7 +184,7 @@ if(typeof document!=='undefined')(()=>{
    $('openWeekLabel').textContent=`${fmtDate(days[0])} – ${fmtDate(days[6])} (Sun–Sat)`;
    const q=$('openSearch').value.toLowerCase(),byClient=new Map();
    for(const s of st.view.shifts.values()){
-     if(s.caregiverId!=null||group(s)==='cancelled'||group(s)!=='open'||s.start>=hi||s.end<=lo||s.clientId==null)continue;
+     if(st.view.inactive.has(s.clientId)||s.caregiverId!=null||group(s)==='cancelled'||group(s)!=='open'||s.start>=hi||s.end<=lo||s.clientId==null)continue;
      if(!byClient.has(s.clientId))byClient.set(s.clientId,[]);byClient.get(s.clientId).push(s);
    }
    const clients=[...byClient].map(([id,shifts])=>({p:st.base.clients.get(id),shifts})).filter(({p})=>[p.name,p.id,p.city,p.zip].join(' ').toLowerCase().includes(q)).sort((a,b)=>a.p.name.localeCompare(b.p.name));
@@ -172,16 +196,16 @@ if(typeof document!=='undefined')(()=>{
  }
  $('openSearch').addEventListener('input',renderOpen);
  $('openTable').addEventListener('click',e=>{const el=e.target.closest('[data-shift]');if(el)openEdit(+el.dataset.shift);});
- function description(c){switch(c.action){case 'assign':return 'Assigned '+nameG(c.caregiverId);case 'unassign':return 'Unassigned caregiver';
+ function description(c){switch(c.action){case 'deactivate_client':return 'Deactivated client';case 'reactivate_client':return 'Reactivated client';case 'assign':return 'Assigned '+nameG(c.caregiverId);case 'unassign':return 'Unassigned caregiver';
    case 'shift_time':return `Time changed ${c.startDelta} / ${c.endDelta} minutes from original`;case 'reschedule':return 'Legacy absolute time change';
    case 'cancel_caregiver':return 'Cancelled by caregiver';case 'cancel_client':return 'Cancelled by client';case 'cancel':return 'Cancelled by office';
    case 'complete':return 'Completed';case 'payroll_only':return 'Payroll only / no billing';case 'clear_completion':return 'Completion cleared';case 'restore':return 'Restored';default:return c.action;}}
  function renderLog(){const rejects=new Map(st.view.rejected.map(x=>[x.change.changeId,x.reason]));const all=[...st.view.applied,...st.view.rejected.map(x=>x.change)].sort((a,b)=>b.ts.localeCompare(a.ts));
-   $('logTable').innerHTML='<thead><tr><th>When</th><th>By</th><th>Shift</th><th>Client</th><th>Change</th><th>Result</th></tr></thead><tbody>'+all.map(c=>`<tr><td>${esc(new Date(c.ts).toLocaleString())}</td><td>${esc(c.by||'')}</td><td>#${c.shiftId}</td><td>${esc(nameC(st.base.shifts.get(c.shiftId)?.clientId))}</td><td>${esc(description(c))}</td><td>${esc(rejects.get(c.changeId)||'Applied')}</td></tr>`).join('')+'</tbody>';}
- function conflicts(id,cg,start,end){return cg==null?[]:[...st.view.shifts.values()].filter(s=>s.id!==id&&s.caregiverId===cg&&group(s)!=='cancelled'&&s.start<end&&s.end>start);}
+   $('logTable').innerHTML='<thead><tr><th>When</th><th>By</th><th>Record</th><th>Client</th><th>Change</th><th>Result</th></tr></thead><tbody>'+all.map(c=>`<tr><td>${esc(new Date(c.ts).toLocaleString())}</td><td>${esc(c.by||'')}</td><td>${c.clientId?'Client C'+c.clientId:'Shift #'+c.shiftId}</td><td>${esc(nameC(c.clientId||st.base.shifts.get(c.shiftId)?.clientId))}</td><td>${esc(description(c))}</td><td>${esc(rejects.get(c.changeId)||'Applied')}</td></tr>`).join('')+'</tbody>';}
+ function conflicts(id,cg,start,end){if(cg==null)return [];return [...st.view.shifts.values()].filter(s=>s.id!==id&&!st.view.inactive.has(s.clientId)&&s.caregiverId===cg&&group(s)!=='cancelled'&&s.start<end&&s.end>start);}
  function warning(){const s=st.view.shifts.get(st.editing);if(!s)return;const cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
    const hits=conflicts(s.id,cg,a,b);$('editWarn').textContent=[!canEdit()?'Connect GitHub and upload the team baseline to edit.':'',a&&b&&b<=a?'End must be after start.':'',hits.length?`⚠ Caregiver overlaps ${hits.map(x=>'#'+x.id).join(', ')}`:''].filter(Boolean).join(' ');}
- function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
+ function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;if(st.view.inactive.has(s.clientId)){status('This client is deactivated.');return;}st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
    $('editTitle').textContent=`Shift #${id} · ${nameC(s.clientId)}`;$('editInfo').textContent=`${fmtRange(s)} · ${s.status}${s.completion?' · '+s.completion:''}`;
    $('editCaregiver').innerHTML='<option value="">— Unassigned —</option>'+[...st.base.caregivers.values()].map(g=>`<option value="${g.id}" ${g.id===s.caregiverId?'selected':''}>${esc(g.name)} (CG${g.id})</option>`).join('');
    $('editStart').value=s.start;$('editEnd').value=s.end;
@@ -198,11 +222,11 @@ if(typeof document!=='undefined')(()=>{
    warning();$('editDlg').showModal();}
  for(const k of ['editCaregiver','editStart','editEnd'])$(k).addEventListener('input',warning);
  $('closeEdit').addEventListener('click',()=>$('editDlg').close());
- function make(action,extra={}){const bytes=crypto.getRandomValues(new Uint8Array(8)),c={v:1,changeId:[...bytes].map(b=>b.toString(16).padStart(2,'0')).join(''),ts:new Date().toISOString(),baseline:st.tag,action,shiftId:st.editing,...extra};
+ function make(action,extra={},clientAction=false){const bytes=crypto.getRandomValues(new Uint8Array(8)),c={v:1,changeId:[...bytes].map(b=>b.toString(16).padStart(2,'0')).join(''),ts:new Date().toISOString(),baseline:st.tag,action,...(clientAction?{}:{shiftId:st.editing}),...extra};
    if(GH.login)c.by=GH.login;const err=Core.validateChange(c,st.base);if(err)throw Error(err);return c;}
  async function push(changes){if(!canEdit())throw Error('Not connected to team baseline');if(!changes.length){$('editDlg').close();return;}st.busy=true;
    try{for(const c of changes){await GH.commitChange(c);st.changes.push(c);}recompute();render();$('editDlg').close();status('Saved '+changes.length+' change(s)');setTimeout(()=>sync(true),1200);}
-   catch(e){$('editWarn').textContent='Save failed: '+e.message;}finally{st.busy=false;}}
+   catch(e){$('editWarn').textContent='Save failed: '+e.message;status('Save failed: '+e.message);}finally{st.busy=false;}}
  $('editForm').addEventListener('submit',async e=>{e.preventDefault();const s=st.view.shifts.get(st.editing),cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
    if(!a||!b||b<=a){$('editWarn').textContent='Invalid time range';return;}const hits=conflicts(s.id,cg,a,b);if(hits.length&&!confirm('Caregiver is double-booked. Save anyway?'))return;
    const out=[];try{if(a!==s.start||b!==s.end){const base=st.base.shifts.get(s.id);out.push(make('shift_time',{startDelta:Core.diffMinutes(a,base.start),endDelta:Core.diffMinutes(b,base.end)}));}
@@ -213,5 +237,37 @@ if(typeof document!=='undefined')(()=>{
    if(!confirm(`Cancel shift #${s.id} (${reason.replace('cancel_','')})?`))return;try{await push([make(reason)]);}catch(err){$('editWarn').textContent=err.message;}});
  $('restoreShiftBtn').addEventListener('click',async()=>{if(confirm('Restore this shift?'))await push([make('restore')]);});
  for(const [id,action,question] of [['completeShiftBtn','complete','Confirm caregiver attended this shift?'],['payrollOnlyBtn','payroll_only','Confirm caregiver attended and this is payroll only, no billing?'],['clearCompletionBtn','clear_completion','Clear completion status?']])$(id).addEventListener('click',async()=>{if(confirm(question))await push([make(action)]);});
+
+ /* ===== Caregiver schedule printing (Option B: weekly calendar + client address list). Runs locally; nothing is sent to GitHub. ===== */
+ function shortClient(full){const n=String(full||'').trim();if(!n)return 'Unknown';
+   if(n.includes(',')){const [last,first]=n.split(',',2).map(x=>x.trim());return `${(first||last).split(/\s+/)[0]} ${last.charAt(0).toUpperCase()}.`;}
+   const parts=n.split(/\s+/);return parts.length>1?`${parts[0]} ${parts[parts.length-1].charAt(0).toUpperCase()}.`:n;}
+ function fullAddress(c){const street=[c.address,c.address2].filter(Boolean).join(', ');const cityLine=[[c.city,c.state].filter(Boolean).join(', '),c.zip].filter(Boolean).join(' ');return [street,cityLine].filter(Boolean).join(', ');}
+ function printSchedule(){const cg=st.base.caregivers.get(st.sel.caregivers);if(!cg)return;
+   const days=weekDays(),last=days[6],after=new Date(last);after.setDate(after.getDate()+1);
+   const lo=Core.dateKey(days[0])+'T00:00',hi=Core.dateKey(after)+'T00:00';
+   const shifts=[...st.view.shifts.values()].filter(s=>s.caregiverId===cg.id&&!st.view.inactive.has(s.clientId)&&group(s)!=='cancelled'&&s.start<hi&&s.end>lo).sort((a,b)=>a.start.localeCompare(b.start));
+   const clients=new Map();for(const s of shifts){const c=st.base.clients.get(s.clientId);if(c)clients.set(c.id,c);}
+   const cal=days.map(d=>{const day=Core.dateKey(d)+'T00:00',n=new Date(d);n.setDate(d.getDate()+1);const next=Core.dateKey(n)+'T00:00';
+     const list=shifts.filter(s=>s.start<next&&s.end>day);
+     return `<div class="day"><h3>${fmtDate(d)}</h3>${list.map(s=>`<div class="visit"><strong>${fmtTime(s.start)}–${fmtTime(s.end)}</strong><div>${esc(shortClient(nameC(s.clientId)))}</div></div>`).join('')||'<p class="none">—</p>'}</div>`;}).join('');
+   const addrs=[...clients.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(c=>`<div class="addr"><b>${esc(shortClient(c.name))}</b><span>${esc(fullAddress(c)||'Address unavailable')}</span></div>`).join('');
+   const html=`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(cg.name)} – Schedule ${esc(fmtDate(days[0]))}–${esc(fmtDate(last))}</title><style>
+@page{size:letter landscape;margin:.4in}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#14283c;margin:0;font-size:10px}
+header{border-bottom:3px solid #0b777c;padding-bottom:8px;margin-bottom:12px}.brand{font-weight:700;color:#19415b;font-size:14px}h1{font-size:19px;margin:6px 0 3px}.meta{font-size:11px}
+.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}.day{border:1px solid #aabac5;min-height:160px;break-inside:avoid}
+.day h3{background:#19415b;color:#fff;text-align:center;font-size:11px;margin:0;padding:6px 2px}.visit{border:1px solid #80b9b8;background:#eaf7f5;margin:5px 3px;padding:5px 4px;border-radius:4px;line-height:1.4;break-inside:avoid}
+.none{text-align:center;color:#9ca8b2;padding-top:24px}.addresses{margin-top:14px}.addresses h2{background:#19415b;color:#fff;padding:6px 9px;font-size:13px;margin:0 0 4px}
+.addr{display:grid;grid-template-columns:100px 1fr;gap:10px;padding:6px 8px;border-bottom:1px solid #dbe4e8;break-inside:avoid}.addr:nth-child(odd){background:#f1f7f8}
+.footer{border-top:1px solid #b4c3cb;margin-top:12px;padding-top:6px;color:#566879;font-size:9px}
+.printbtn{padding:8px 14px;margin-bottom:12px;background:#19415b;color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:13px}
+@media print{.printbtn{display:none}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}@media screen{body{padding:18px;max-width:1150px;margin:auto}}
+</style></head><body><button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
+<header><div class="brand">STONEBRIDGE HOME CARE</div><h1>Caregiver Schedule</h1><div class="meta"><b>Caregiver:</b> ${esc(cg.name)} &nbsp;|&nbsp; <b>Week:</b> ${esc(fmtDate(days[0]))} – ${esc(fmtDate(last))}, ${last.getFullYear()}</div></header>
+<div class="cal">${cal}</div><section class="addresses"><h2>Client addresses</h2>${addrs||'<p>No visits scheduled this week.</p>'}</section>
+<div class="footer">Generated ${esc(new Date().toLocaleString())} · Schedules can change. Confirm with the office before each visit. Contains confidential client information. Keep secure and dispose of securely.</div></body></html>`;
+   const w=window.open('','_blank');if(!w){status('Pop-up blocked. Allow pop-ups for this site to print schedules.');return;}
+   w.document.open();w.document.write(html);w.document.close();w.focus();setTimeout(()=>w.print(),300);
+   status('Print preview opened. Choose "Save as PDF" as the printer to save a PDF.');}
  GH.loadConfig().then(()=>{chrome();setInterval(()=>{if(st.base&&!st.busy&&document.visibilityState==='visible')sync(true);},Math.max(20,GH.cfg.pollSeconds||60)*1000);});
 })();
