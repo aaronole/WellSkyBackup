@@ -1,560 +1,217 @@
 'use strict';
-/* =====================================================================
-   CORE: CSV parsing, stable IDs, change validation, change replay.
-   Pure functions - no DOM, no network. (Also loadable in Node for tests.)
-   ===================================================================== */
+/* Stonebridge offline-first scheduler. No PHI is sent to GitHub by this app.
+   Public edit metadata is NOT anonymous or automatically HIPAA-compliant. */
 const Core = (() => {
-  const REQUIRED = ['SCHEDULE_START_LOCAL', 'SCHEDULE_END_LOCAL', 'CAREGIVER_NAME', 'PATIENT_NAME', 'SHIFT_STATUS'];
-  const STAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
-  const ACTIONS = ['assign', 'unassign', 'reschedule', 'cancel', 'restore'];
-  const ALLOWED_KEYS = new Set(['v', 'changeId', 'ts', 'by', 'baseline', 'action', 'shiftId', 'caregiverId', 'start', 'end']);
-
+  const ACTIONS = ['assign','unassign','reschedule','shift_time','cancel','cancel_caregiver','cancel_client','restore','complete','payroll_only','clear_completion'];
+  const KEYS = new Set(['v','changeId','ts','by','baseline','action','shiftId','caregiverId','start','end','startDelta','endDelta']);
+  const pad = n => String(n).padStart(2,'0');
+  const norm = s => String(s||'').trim().replace(/\s+/g,' ');
   function parseCSV(text) {
-    const rows = []; let row = []; let field = ''; let q = false;
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i];
-      if (q) {
-        if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
-        else field += c;
-      } else if (c === '"') q = true;
-      else if (c === ',') { row.push(field); field = ''; }
-      else if (c === '\n' || c === '\r') {
-        if (c === '\r' && text[i + 1] === '\n') i++;
-        row.push(field); rows.push(row); row = []; field = '';
-      } else field += c;
-    }
-    if (field !== '' || row.length) { row.push(field); rows.push(row); }
-    return rows;
+    const out=[];let row=[],field='',quoted=false;
+    text=text.replace(/^\uFEFF/,'');
+    for(let i=0;i<text.length;i++) {const c=text[i];if(quoted){if(c==='"'){if(text[i+1]==='"'){field+='"';i++;}else quoted=false;}else field+=c;}
+      else if(c==='"')quoted=true;else if(c===','){row.push(field);field='';}
+      else if(c==='\r'||c==='\n'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(field);out.push(row);row=[];field='';}else field+=c;}
+    if(field||row.length){row.push(field);out.push(row);}return out;
   }
-
-  // "2026-12-18 05:30:00.000" -> "2026-12-18T05:30" (wall-clock local time, no timezone math)
-  function parseStamp(s) {
-    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(s || '').trim());
-    return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}` : null;
-  }
-  function toDate(stamp) {
-    const [d, t] = stamp.split('T'); const [y, mo, da] = d.split('-').map(Number); const [h, mi] = t.split(':').map(Number);
-    return new Date(y, mo - 1, da, h, mi);
-  }
-  function pad(n) { return String(n).padStart(2, '0'); }
-  function dateKey(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
-  function weekStartSunday(d) { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() - x.getDay()); return x; }
-
-  function statusGroup(status, caregiverId) {
-    const s = String(status || '').toLowerCase();
-    if (s.startsWith('cancel')) return 'cancelled';
-    if (caregiverId == null) return s.includes('unknown') ? 'unknown' : 'open';
-    if (s.includes('unknown')) return 'unknown';
-    return 'scheduled';
-  }
-
-  const norm = s => String(s || '').trim().replace(/\s+/g, ' ');
-  const byName = (a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }) || (a < b ? -1 : a > b ? 1 : 0);
-
-  /* IDs are deterministic for a given CSV file:
-     - Shift IDs: 1..N in the file's row order
-     - Client / Caregiver IDs: 1..N in alphabetical order of the name
-     The SHA-256 fingerprint in config.json guarantees everyone uses the same file. */
-  function buildBaseline(text) {
-    const rows = parseCSV(text.replace(/^\uFEFF/, ''));
-    if (!rows.length) throw new Error('The file is empty.');
-    const header = rows[0].map(h => h.trim());
-    const missing = REQUIRED.filter(r => !header.includes(r));
-    if (missing.length) throw new Error('Missing required column(s): ' + missing.join(', '));
-    const col = name => header.indexOf(name);
-    const get = (r, name) => { const i = col(name); return i < 0 ? '' : norm(r[i]); };
-
-    const raw = [];
-    for (let i = 1; i < rows.length; i++) {
-      const r = rows[i];
-      if (r.length === 1 && r[0].trim() === '') continue;
-      const start = parseStamp(get(r, 'SCHEDULE_START_LOCAL'));
-      const end = parseStamp(get(r, 'SCHEDULE_END_LOCAL'));
-      if (!start || !end) throw new Error(`Row ${i + 1}: could not read the start/end time.`);
-      raw.push({ r, start, end, client: get(r, 'PATIENT_NAME'), caregiver: get(r, 'CAREGIVER_NAME'), status: get(r, 'SHIFT_STATUS') || 'Unknown' });
-    }
-
-    const clientNames = [...new Set(raw.map(x => x.client).filter(Boolean))].sort(byName);
-    const cgNames = [...new Set(raw.map(x => x.caregiver).filter(Boolean))].sort(byName);
-    const clientId = new Map(clientNames.map((n, i) => [n, i + 1]));
-    const cgId = new Map(cgNames.map((n, i) => [n, i + 1]));
-
-    const clients = new Map(clientNames.map((n, i) => [i + 1, { id: i + 1, name: n, address: '', address2: '', city: '', state: '', zip: '', home: '', mobile: '', work: '', email: '' }]));
-    const caregivers = new Map(cgNames.map((n, i) => [i + 1, { id: i + 1, name: n }]));
-    const fields = { address: 'ADDRESS', address2: 'ADDRESS_LINE_2', city: 'CITY', state: 'STATE', zip: 'ZIP', home: 'HOME_PHONE', mobile: 'MOBILE_PHONE', work: 'WORK_PHONE', email: 'EMAIL' };
-
-    const shifts = new Map();
-    raw.forEach((x, i) => {
-      const id = i + 1;
-      const cId = x.client ? clientId.get(x.client) : null;
-      const gId = x.caregiver ? cgId.get(x.caregiver) : null;
-      if (cId) { const c = clients.get(cId); for (const [k, h] of Object.entries(fields)) { const v = get(x.r, h); if (v) c[k] = v; } }
-      shifts.set(id, { id, clientId: cId, caregiverId: gId, start: x.start, end: x.end, status: x.status });
-    });
-    return { shifts, clients, caregivers };
-  }
-
-  // Privacy guard: a change may only contain whitelisted keys with ID/time-shaped values. No free text, no names.
-  function validateChange(c, baseline) {
-    if (!c || typeof c !== 'object' || Array.isArray(c)) return 'not an object';
-    for (const k of Object.keys(c)) if (!ALLOWED_KEYS.has(k)) return 'unexpected field: ' + k;
-    if (c.v !== 1) return 'bad version';
-    if (!/^[a-f0-9]{16}$/.test(c.changeId || '')) return 'bad changeId';
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(c.ts || '')) return 'bad timestamp';
-    if (c.by !== undefined && !/^[A-Za-z0-9-]{1,39}$/.test(c.by)) return 'bad author';
-    if (!/^[a-f0-9]{12}$/.test(c.baseline || '')) return 'bad baseline';
-    if (!ACTIONS.includes(c.action)) return 'bad action';
-    if (!Number.isInteger(c.shiftId) || c.shiftId < 1) return 'bad shiftId';
-    if (baseline && !baseline.shifts.has(c.shiftId)) return 'unknown shift';
-    if (c.action === 'assign') {
-      if (!Number.isInteger(c.caregiverId) || c.caregiverId < 1) return 'bad caregiverId';
-      if (baseline && !baseline.caregivers.has(c.caregiverId)) return 'unknown caregiver';
-    } else if (c.caregiverId !== undefined) return 'caregiverId not allowed';
-    if (c.action === 'reschedule') {
-      if (!STAMP_RE.test(c.start || '') || !STAMP_RE.test(c.end || '')) return 'bad start/end';
-      if (c.end <= c.start) return 'end before start';
-    } else if (c.start !== undefined || c.end !== undefined) return 'start/end not allowed';
-    return null;
-  }
-
-  // Replay changes in time order on top of the baseline. Returns current shifts + per-shift history.
-  function applyChanges(baseline, changes, baselineTag) {
-    const shifts = new Map();
-    for (const [id, s] of baseline.shifts) shifts.set(id, { ...s, edited: false });
-    const history = new Map(); const applied = []; const rejected = [];
-    const seen = new Set();
-    const ordered = [...changes].sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.changeId < b.changeId ? -1 : 1));
-    for (const c of ordered) {
-      if (seen.has(c.changeId)) continue; seen.add(c.changeId);
-      const err = validateChange(c, baseline) || (baselineTag && c.baseline !== baselineTag ? 'different baseline' : null);
-      if (err) { rejected.push({ change: c, reason: err }); continue; }
-      const s = shifts.get(c.shiftId);
-      const cancelled = statusGroup(s.status, s.caregiverId) === 'cancelled';
-      let reason = null;
-      switch (c.action) {
-        case 'assign': if (cancelled) reason = 'shift is cancelled'; else { s.caregiverId = c.caregiverId; s.status = 'Scheduled'; } break;
-        case 'unassign': if (cancelled) reason = 'shift is cancelled'; else { s.caregiverId = null; s.status = 'Open Shift'; } break;
-        case 'reschedule': s.start = c.start; s.end = c.end; break;
-        case 'cancel': if (cancelled) reason = 'already cancelled'; else if (s.caregiverId != null) reason = 'only unstaffed shifts can be cancelled'; else s.status = 'Cancelled by office'; break;
-        case 'restore': if (!cancelled) reason = 'shift is not cancelled'; else s.status = s.caregiverId != null ? 'Scheduled' : 'Open Shift'; break;
+  function stamp(s){const m=/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(s||''));return m?`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`:null;}
+  function toDate(s){const [y,m,d,h,mi]=s.match(/\d+/g).map(Number);return new Date(y,m-1,d,h,mi);}
+  function dateKey(d){return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;}
+  function sunday(d){const x=new Date(d.getFullYear(),d.getMonth(),d.getDate());x.setDate(x.getDate()-x.getDay());return x;}
+  function addMinutes(s,n){const d=toDate(s);d.setMinutes(d.getMinutes()+n);return `${dateKey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;}
+  function diffMinutes(a,b){return Math.round((toDate(a)-toDate(b))/60000);}
+  function statusGroup(s){const x=String(s.status||'').toLowerCase();if(x.includes('cancel'))return 'cancelled';if(x.includes('unknown'))return 'unknown';return s.caregiverId==null?'open':'scheduled';}
+  function buildBaseline(text){const rows=parseCSV(text);if(!rows.length)throw Error('Empty CSV');const head=rows.shift().map(norm);
+    for(const k of ['SCHEDULE_START_LOCAL','SCHEDULE_END_LOCAL','PATIENT_NAME','CAREGIVER_NAME','SHIFT_STATUS'])if(!head.includes(k))throw Error('Missing column: '+k);
+    const get=(r,k)=>{const i=head.indexOf(k);return i<0?'':norm(r[i]);};
+    const raw=rows.filter(r=>r.some(x=>norm(x))).map((r,i)=>{const start=stamp(get(r,'SCHEDULE_START_LOCAL')),end=stamp(get(r,'SCHEDULE_END_LOCAL'));
+      if(!start||!end||end<=start)throw Error('Invalid shift time at data row '+(i+1));return {r,start,end,client:get(r,'PATIENT_NAME'),cg:get(r,'CAREGIVER_NAME'),status:get(r,'SHIFT_STATUS')||'Unknown'};});
+    const sort=(a,b)=>a.localeCompare(b,'en',{sensitivity:'base'})||(a<b?-1:a>b?1:0);
+    const cn=[...new Set(raw.map(x=>x.client).filter(Boolean))].sort(sort),gn=[...new Set(raw.map(x=>x.cg).filter(Boolean))].sort(sort);
+    const cm=new Map(cn.map((n,i)=>[n,i+1])),gm=new Map(gn.map((n,i)=>[n,i+1]));
+    const clients=new Map(cn.map((name,i)=>[i+1,{id:i+1,name}])),caregivers=new Map(gn.map((name,i)=>[i+1,{id:i+1,name}]));
+    const fields={address:'ADDRESS',address2:'ADDRESS_LINE_2',city:'CITY',state:'STATE',zip:'ZIP',home:'HOME_PHONE',mobile:'MOBILE_PHONE',work:'WORK_PHONE',email:'EMAIL'};
+    const shifts=new Map();raw.forEach((x,i)=>{const clientId=cm.get(x.client)||null,caregiverId=gm.get(x.cg)||null;
+      if(clientId){const c=clients.get(clientId);for(const [k,v] of Object.entries(fields)){const val=get(x.r,v);if(val)c[k]=val;}}
+      shifts.set(i+1,{id:i+1,clientId,caregiverId,start:x.start,end:x.end,status:x.status,completion:null});});
+    return {shifts,clients,caregivers};}
+  function validateChange(c,b){if(!c||typeof c!=='object'||Array.isArray(c))return 'invalid record';
+    if(Object.keys(c).some(k=>!KEYS.has(k)))return 'unexpected field';
+    if(c.v!==1||!/^[a-f0-9]{16}$/.test(c.changeId||'')||!/^[a-f0-9]{12}$/.test(c.baseline||''))return 'invalid metadata';
+    if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(c.ts||''))return 'invalid timestamp';
+    if(c.by!==undefined&&!/^[a-zA-Z0-9-]{1,39}$/.test(c.by))return 'invalid author';
+    if(!ACTIONS.includes(c.action)||!Number.isInteger(c.shiftId)||!b.shifts.has(c.shiftId))return 'invalid action/shift';
+    if(c.action==='assign'){if(!Number.isInteger(c.caregiverId)||!b.caregivers.has(c.caregiverId))return 'invalid caregiver';}
+    else if(c.caregiverId!==undefined)return 'unexpected caregiver';
+    if(c.action==='shift_time'){
+      if(!Number.isInteger(c.startDelta)||!Number.isInteger(c.endDelta)||Math.abs(c.startDelta)>44640||Math.abs(c.endDelta)>44640)return 'invalid time deltas';
+      if(c.start!==undefined||c.end!==undefined)return 'absolute times not permitted';
+    }else if(c.action==='reschedule'){ // Legacy historical edits, read only; never create new absolute-time edits.
+      if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(c.start||'')||!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(c.end||'')||c.end<=c.start)return 'invalid legacy times';
+    }else if(['start','end','startDelta','endDelta'].some(k=>c[k]!==undefined))return 'unexpected time data';
+    return null;}
+  function applyChanges(b,changes,tag){const shifts=new Map([...b.shifts].map(([id,s])=>[id,{...s,edited:false}]));const history=new Map(),applied=[],rejected=[],seen=new Set();
+    for(const c of [...changes].sort((a,b)=>(a.ts||'').localeCompare(b.ts||'')||(a.changeId||'').localeCompare(b.changeId||''))){
+      if(seen.has(c.changeId))continue;seen.add(c.changeId);let err=validateChange(c,b)||(c.baseline!==tag?'wrong CSV baseline':null);
+      if(err){rejected.push({change:c,reason:err});continue;}const s=shifts.get(c.shiftId),cancelled=statusGroup(s)==='cancelled';
+      switch(c.action){
+        case 'assign':if(cancelled)err='cancelled shift';else{s.caregiverId=c.caregiverId;s.status='Scheduled';s.completion=null;}break;
+        case 'unassign':if(cancelled)err='cancelled shift';else{s.caregiverId=null;s.status='Open Shift';s.completion=null;}break;
+        case 'shift_time':{if(cancelled){err='cancelled shift';break;}const base=b.shifts.get(s.id);const start=addMinutes(base.start,c.startDelta),end=addMinutes(base.end,c.endDelta);
+          if(end<=start)err='end before start';else{s.start=start;s.end=end;s.completion=null;}break;}
+        case 'reschedule':if(cancelled)err='cancelled shift';else{s.start=c.start;s.end=c.end;s.completion=null;}break;
+        case 'cancel':if(cancelled)err='already cancelled';else if(s.caregiverId!=null)err='office cancellation requires unstaffed shift';else{s.status='Cancelled by office';s.completion=null;}break;
+        case 'cancel_caregiver':if(cancelled)err='already cancelled';else if(s.caregiverId==null)err='caregiver cancellation requires staffed shift';else{s.status='Cancelled by caregiver';s.completion=null;}break;
+        case 'cancel_client':if(cancelled)err='already cancelled';else{s.status='Cancelled by client';s.completion=null;}break;
+        case 'restore':if(!cancelled)err='not cancelled';else{s.status=s.caregiverId==null?'Open Shift':'Scheduled';s.completion=null;}break;
+        case 'complete':case 'payroll_only':if(cancelled||s.caregiverId==null)err='requires active staffed shift';else s.completion=c.action==='complete'?'completed':'payroll_only';break;
+        case 'clear_completion':s.completion=null;break;
       }
-      if (reason) { rejected.push({ change: c, reason }); continue; }
-      s.edited = true;
-      if (!history.has(c.shiftId)) history.set(c.shiftId, []);
-      history.get(c.shiftId).push(c); applied.push(c);
-    }
-    return { shifts, history, applied, rejected };
-  }
-
-  // Caregiver double-booking: returns Set of shift IDs that overlap another active shift for the same caregiver.
-  function findConflicts(shifts) {
-    const byCg = new Map(); const out = new Set();
-    for (const s of shifts.values()) {
-      if (s.caregiverId == null || statusGroup(s.status, s.caregiverId) === 'cancelled') continue;
-      if (!byCg.has(s.caregiverId)) byCg.set(s.caregiverId, []);
-      byCg.get(s.caregiverId).push(s);
-    }
-    for (const list of byCg.values()) {
-      list.sort((a, b) => (a.start < b.start ? -1 : 1));
-      let maxEnd = null, maxId = null;
-      for (const s of list) {
-        if (maxEnd && s.start < maxEnd) { out.add(s.id); out.add(maxId); }
-        if (!maxEnd || s.end > maxEnd) { maxEnd = s.end; maxId = s.id; }
-      }
-    }
-    return out;
-  }
-
-  return { parseCSV, parseStamp, toDate, dateKey, weekStartSunday, statusGroup, buildBaseline, validateChange, applyChanges, findConflicts, pad };
+      if(err){rejected.push({change:c,reason:err});continue;}s.edited=true;if(!history.has(s.id))history.set(s.id,[]);history.get(s.id).push(c);applied.push(c);
+    }return {shifts,history,applied,rejected};}
+  function conflicts(shifts){const by=new Map(),bad=new Set();for(const s of shifts.values()){if(s.caregiverId==null||statusGroup(s)==='cancelled')continue;if(!by.has(s.caregiverId))by.set(s.caregiverId,[]);by.get(s.caregiverId).push(s);}
+    for(const arr of by.values()){arr.sort((a,b)=>a.start.localeCompare(b.start));for(let i=0;i<arr.length;i++)for(let j=i+1;j<arr.length&&arr[j].start<arr[i].end;j++){bad.add(arr[i].id);bad.add(arr[j].id);}}return bad;}
+  return {parseCSV,buildBaseline,validateChange,applyChanges,conflicts,toDate,dateKey,sunday,addMinutes,diffMinutes,statusGroup,pad};
 })();
-if (typeof module !== 'undefined') module.exports = Core;
+if(typeof module!=='undefined')module.exports=Core;
 
-/* =====================================================================
-   GITHUB SYNC: one small JSON file per change in /changes (append-only,
-   so two schedulers editing at once never create merge conflicts).
-   ===================================================================== */
-const GH = (() => {
-  let cfg = { owner: '', repo: '', branch: 'main', baselineHash: '', pollSeconds: 60 };
-  let token = '';
-  let login = '';
-  const API = 'https://api.github.com';
-
-  async function loadConfig() {
-    try { const r = await fetch('config.json', { cache: 'no-store' }); if (r.ok) cfg = { ...cfg, ...(await r.json()) }; } catch (_) {}
-    if ((!cfg.owner || !cfg.repo) && typeof location !== 'undefined') {
-      const m = /^([^.]+)\.github\.io$/i.exec(location.hostname);
-      const seg = location.pathname.split('/').filter(Boolean)[0];
-      if (m) { cfg.owner = cfg.owner || m[1]; cfg.repo = cfg.repo || seg || `${m[1]}.github.io`; }
-    }
-    try { token = sessionStorage.getItem('sbToken') || ''; login = sessionStorage.getItem('sbLogin') || ''; } catch (_) {}
-    return cfg;
-  }
-  async function api(path, opts = {}) {
-    const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const r = await fetch(API + path, { ...opts, headers, cache: 'no-store' });
-    if (!r.ok) { const e = new Error(`GitHub ${r.status}: ${(await r.text()).slice(0, 200)}`); e.status = r.status; throw e; }
-    return r.status === 204 ? null : r.json();
-  }
-  const repoPath = () => `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}`;
-  const b64 = s => btoa(unescape(encodeURIComponent(s)));
-  const unb64 = s => decodeURIComponent(escape(atob(s.replace(/\s/g, ''))));
-
-  async function connect(t) {
-    token = t.trim();
-    const me = await api('/user');
-    const repo = await api(repoPath());
-    if (!repo.permissions || !repo.permissions.push) throw new Error('This token cannot write to the repository.');
-    login = me.login;
-    try { sessionStorage.setItem('sbToken', token); sessionStorage.setItem('sbLogin', login); } catch (_) {}
-    return login;
-  }
-  function disconnect() { token = ''; login = ''; try { sessionStorage.removeItem('sbToken'); sessionStorage.removeItem('sbLogin'); } catch (_) {} }
-
-  // Changes are immutable, so they can be cached by blob SHA (they contain IDs only, no PHI).
-  async function listChanges() {
-    if (!cfg.owner || !cfg.repo) return [];
-    let tree;
-    try { tree = await api(`${repoPath()}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`); }
-    catch (e) { if (e.status === 404 || e.status === 409) return []; throw e; }
-    const files = (tree.tree || []).filter(f => f.type === 'blob' && /^changes\/[^/]+\.json$/.test(f.path));
-    const out = [];
-    const queue = [...files];
-    async function worker() {
-      while (queue.length) {
-        const f = queue.shift(); const key = 'sbChg:' + f.sha; let txt = null;
-        try { txt = localStorage.getItem(key); } catch (_) {}
-        if (!txt) {
-          const blob = await api(`${repoPath()}/git/blobs/${f.sha}`);
-          txt = unb64(blob.content);
-          try { localStorage.setItem(key, txt); } catch (_) {}
-        }
-        try { out.push(JSON.parse(txt)); } catch (_) {}
-      }
-    }
-    await Promise.all(Array.from({ length: 6 }, worker));
-    return out;
-  }
-  async function commitChange(change) {
-    const name = `changes/${change.ts.replace(/[:.]/g, '-')}-${change.changeId}.json`;
-    const msg = `Shift ${change.shiftId}: ${change.action}`;
-    await api(`${repoPath()}/contents/${name}`, { method: 'PUT', body: JSON.stringify({ message: msg, content: b64(JSON.stringify(change, null, 2) + '\n'), branch: cfg.branch }) });
-  }
-  async function setBaseline(hash) {
-    const cur = await api(`${repoPath()}/contents/config.json?ref=${encodeURIComponent(cfg.branch)}`);
-    const data = { ...JSON.parse(unb64(cur.content)), baselineHash: hash };
-    await api(`${repoPath()}/contents/config.json`, { method: 'PUT', body: JSON.stringify({ message: 'Set team baseline schedule fingerprint', content: b64(JSON.stringify(data, null, 2) + '\n'), sha: cur.sha, branch: cfg.branch }) });
-    cfg.baselineHash = hash;
-  }
-  return { loadConfig, connect, disconnect, listChanges, commitChange, setBaseline, get cfg() { return cfg; }, get connected() { return !!token; }, get login() { return login; } };
+const GH=(()=>{let cfg={owner:'',repo:'',branch:'main',baselineHash:'',pollSeconds:60},token='',login='';const API='https://api.github.com';
+  const path=()=>`/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}`;
+  const b64=s=>btoa(unescape(encodeURIComponent(s))),unb64=s=>decodeURIComponent(escape(atob(s.replace(/\s/g,''))));
+  async function api(route,opts={}){const h={Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opts.headers||{})};if(token)h.Authorization=`Bearer ${token}`;
+    const r=await fetch(API+route,{...opts,headers:h,cache:'no-store'});if(!r.ok){const e=Error(`GitHub ${r.status}: ${(await r.text()).slice(0,180)}`);e.status=r.status;throw e;}return r.status===204?null:r.json();}
+  async function loadConfig(){try{const r=await fetch('config.json',{cache:'no-store'});if(r.ok)cfg={...cfg,...await r.json()};}catch(_){ }
+    if(!cfg.owner||!cfg.repo){const m=/^([^.]+)\.github\.io$/i.exec(location.hostname),seg=location.pathname.split('/').filter(Boolean)[0];if(m){cfg.owner||=m[1];cfg.repo||=seg||m[1]+'.github.io';}}
+    try{token=sessionStorage.getItem('sbToken')||'';login=sessionStorage.getItem('sbLogin')||'';}catch(_){ }return cfg;}
+  async function connect(t){token=t.trim();const me=await api('/user'),repo=await api(path());if(!repo.permissions?.push)throw Error('Token cannot write to this repository');login=me.login;
+    try{sessionStorage.setItem('sbToken',token);sessionStorage.setItem('sbLogin',login);}catch(_){ }return login;}
+  function disconnect(){token='';login='';try{sessionStorage.removeItem('sbToken');sessionStorage.removeItem('sbLogin');}catch(_){ }}
+  async function listChanges(){if(!cfg.owner||!cfg.repo)return [];let tree;try{tree=await api(`${path()}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1`);}catch(e){if(e.status===404||e.status===409)return [];throw e;}
+    if(tree.truncated)throw Error('Repository tree truncated; cannot safely synchronize all changes');
+    const queue=(tree.tree||[]).filter(f=>f.type==='blob'&&/^changes\/[^/]+\.json$/.test(f.path));const out=[];
+    async function worker(){while(queue.length){const f=queue.shift();let txt=null;try{txt=localStorage.getItem('sbChg:'+f.sha);}catch(_){ }
+      if(!txt){const blob=await api(`${path()}/git/blobs/${f.sha}`);txt=unb64(blob.content);try{localStorage.setItem('sbChg:'+f.sha,txt);}catch(_){ }}
+      try{out.push(JSON.parse(txt));}catch(_){ }}}
+    await Promise.all(Array.from({length:6},worker));return out;}
+  async function commitChange(c){const filename=`changes/${c.ts.replace(/[:.]/g,'-')}-${c.changeId}.json`;
+    return api(`${path()}/contents/${filename}`,{method:'PUT',body:JSON.stringify({message:`Shift ${c.shiftId}: ${c.action}`,content:b64(JSON.stringify(c,null,2)+'\n'),branch:cfg.branch})});}
+  async function setBaseline(hash){const old=await api(`${path()}/contents/config.json?ref=${encodeURIComponent(cfg.branch)}`),data={...JSON.parse(unb64(old.content)),baselineHash:hash};
+    await api(`${path()}/contents/config.json`,{method:'PUT',body:JSON.stringify({message:'Set team baseline fingerprint',content:b64(JSON.stringify(data,null,2)+'\n'),sha:old.sha,branch:cfg.branch})});cfg.baselineHash=hash;}
+  return {loadConfig,connect,disconnect,listChanges,commitChange,setBaseline,get cfg(){return cfg;},get connected(){return !!token;},get login(){return login;}};
 })();
-
-/* =====================================================================
-   UI
-   ===================================================================== */
-if (typeof document !== 'undefined') (() => {
-  const $ = id => document.getElementById(id);
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-  const st = { baseline: null, hash: '', tag: '', changes: [], view: null, conflicts: new Set(), tab: 'clients',
-    sel: { clients: null, caregivers: null }, week: Core.weekStartSunday(new Date()), editing: null, busy: false };
-
-  const fmtTime = stamp => { const d = Core.toDate(stamp); let h = d.getHours(); const m = Core.pad(d.getMinutes()); const ap = h < 12 ? 'a' : 'p'; h = h % 12 || 12; return `${h}:${m}${ap}`; };
-  const fmtDate = stamp => { const d = Core.toDate(stamp); return `${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${d.getDate()}`; };
-  const fmtRange = s => `${fmtDate(s.start)} ${fmtTime(s.start)}–${s.end.slice(0, 10) === s.start.slice(0, 10) ? '' : fmtDate(s.end) + ' '}${fmtTime(s.end)}`;
-  const cgName = id => (id == null ? 'Unassigned' : st.baseline.caregivers.get(id)?.name || `Caregiver #${id}`);
-  const clName = id => st.baseline.clients.get(id)?.name || `Client #${id}`;
-  const status = msg => { $('statusBar').textContent = msg; };
-  const group = s => Core.statusGroup(s.status, s.caregiverId);
-
-  function banner(html) { const b = $('banner'); if (!html) { b.hidden = true; b.innerHTML = ''; return; } b.hidden = false; b.innerHTML = html; }
-  const canEdit = () => GH.connected && st.baseline && GH.cfg.baselineHash && st.hash === GH.cfg.baselineHash;
-
-  function recompute() {
-    st.view = Core.applyChanges(st.baseline, st.changes, st.tag);
-    st.conflicts = Core.findConflicts(st.view.shifts);
-  }
-
-  function updateChrome() {
-    $('connectBtn').textContent = GH.connected ? `GitHub: ${GH.login}` : 'Connect GitHub';
-    $('syncBtn').disabled = !st.baseline;
-    if (!st.baseline) return banner('');
-    if (!GH.cfg.owner || !GH.cfg.repo) return banner('Team sync is not configured. Set <b>owner</b> and <b>repo</b> in config.json. Viewing only.');
-    if (!GH.cfg.baselineHash) {
-      return banner(`No team baseline is set yet. If this is the agreed starting CSV, set it as the baseline so everyone gets the same Shift, Client, and Caregiver IDs.
-        <button id="setBaseBtn" class="btn" type="button" ${GH.connected ? '' : 'disabled'}>Set as team baseline</button>${GH.connected ? '' : ' (connect GitHub first)'}`);
-    }
-    if (st.hash !== GH.cfg.baselineHash) return banner('This CSV does not match the team baseline file, so IDs would not line up. Team edits are hidden and editing is disabled. Upload the same CSV everyone started with.');
-    if (st.view && st.view.rejected.length) return banner(`${st.view.rejected.length} shared change(s) could not be applied (see Change Log).`);
-    banner(GH.connected ? '' : 'Viewing team schedule. Connect GitHub to make edits.');
-  }
-
-  /* ---------- CSV upload ---------- */
-  $('csvInput').addEventListener('change', async e => {
-    const f = e.target.files[0]; e.target.value = '';
-    if (!f) return;
-    try {
-      const buf = await f.arrayBuffer();
-      const text = new TextDecoder('utf-8').decode(buf);
-      const baseline = Core.buildBaseline(text);
-      const digest = await crypto.subtle.digest('SHA-256', buf);
-      st.hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
-      st.tag = st.hash.slice(0, 12);
-      st.baseline = baseline; st.changes = []; st.sel = { clients: null, caregivers: null };
-      recompute();
-      $('empty').hidden = true; $('app').hidden = false;
-      status(`Loaded ${baseline.shifts.size} shifts, ${baseline.clients.size} clients, ${baseline.caregivers.size} caregivers (file kept in this tab only).`);
-      await sync();
-    } catch (err) { status(''); banner(esc('Could not read that CSV: ' + err.message)); }
-  });
-
-  /* ---------- Sync ---------- */
-  async function sync(quiet) {
-    if (!st.baseline) return;
-    updateChrome();
-    if (!GH.cfg.owner || !GH.cfg.repo || st.hash !== GH.cfg.baselineHash) { recompute(); renderAll(); return; }
-    try {
-      if (!quiet) status('Syncing team changes…');
-      st.changes = await GH.listChanges();
-      recompute();
-      status(`Synced ${new Date().toLocaleTimeString()} · ${st.view.applied.length} team edit(s) applied.`);
-    } catch (err) { status('Sync failed: ' + err.message); }
-    updateChrome(); renderAll();
-  }
-  $('syncBtn').addEventListener('click', () => sync());
-  setInterval(() => { if (st.baseline && !st.busy && document.visibilityState === 'visible') sync(true); }, Math.max(20, GH.cfg.pollSeconds || 60) * 1000);
-
-  $('banner').addEventListener('click', async e => {
-    if (e.target.id !== 'setBaseBtn') return;
-    if (!confirm('Set this CSV as the team baseline? Everyone must then upload this exact file.')) return;
-    try { await GH.setBaseline(st.hash); status('Team baseline set.'); await sync(); } catch (err) { status('Could not set baseline: ' + err.message); }
-  });
-
-  /* ---------- Connect ---------- */
-  $('connectBtn').addEventListener('click', () => { $('connectMsg').textContent = ''; $('tokenInput').value = ''; $('connectDlg').showModal(); });
-  $('closeConnect').addEventListener('click', () => $('connectDlg').close());
-  $('disconnectBtn').addEventListener('click', () => { GH.disconnect(); $('connectDlg').close(); updateChrome(); renderAll(); });
-  $('connectForm').addEventListener('submit', async e => {
-    e.preventDefault(); $('connectMsg').textContent = 'Checking…';
-    try { const who = await GH.connect($('tokenInput').value); $('tokenInput').value = ''; $('connectDlg').close(); status(`Connected as ${who}.`); await sync(); }
-    catch (err) { GH.disconnect(); $('connectMsg').textContent = err.message; }
-  });
-
-  /* ---------- Tabs ---------- */
-  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
-    st.tab = t.dataset.tab;
-    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === t));
-    $('search').value = '';
-    renderAll();
-  }));
-
-  function renderAll() {
-    if (!st.baseline || !st.view) return;
-    const people = st.tab === 'clients' || st.tab === 'caregivers';
-    $('peopleView').hidden = !people; $('openView').hidden = st.tab !== 'open'; $('logView').hidden = st.tab !== 'log';
-    if (people) { renderList(); renderProfile(); renderWeek(); }
-    if (st.tab === 'open') renderOpen();
-    if (st.tab === 'log') renderLog();
-  }
-
-  /* ---------- People list ---------- */
-  function personText(p) { return [p.name, '#' + p.id, p.city, p.zip, p.home, p.mobile, p.work, p.address].filter(Boolean).join(' ').toLowerCase(); }
-  function renderList() {
-    const isClient = st.tab === 'clients';
-    const src = isClient ? st.baseline.clients : st.baseline.caregivers;
-    const q = $('search').value.trim().toLowerCase();
-    const items = [...src.values()].filter(p => !q || personText(p).includes(q));
-    if (st.sel[st.tab] == null && items.length) st.sel[st.tab] = items[0].id;
-    $('peopleList').innerHTML = items.map(p => `<li tabindex="0" data-id="${p.id}" class="${p.id === st.sel[st.tab] ? 'sel' : ''}"><span>${esc(p.name)}</span><span class="id">${isClient ? 'C' : 'CG'}${p.id}</span></li>`).join('') || '<li class="muted">No matches</li>';
-  }
-  $('search').addEventListener('input', renderList);
-  const pick = li => { if (!li || !li.dataset.id) return; st.sel[st.tab] = Number(li.dataset.id); renderList(); renderProfile(); renderWeek(); };
-  $('peopleList').addEventListener('click', e => pick(e.target.closest('li')));
-  $('peopleList').addEventListener('keydown', e => { if (e.key === 'Enter') pick(e.target.closest('li')); });
-
-  function shiftsFor() {
-    const id = st.sel[st.tab]; if (id == null) return [];
-    const key = st.tab === 'clients' ? 'clientId' : 'caregiverId';
-    return [...st.view.shifts.values()].filter(s => s[key] === id);
-  }
-
-  function renderProfile() {
-    const id = st.sel[st.tab]; if (id == null) { $('profile').innerHTML = ''; return; }
-    const list = shiftsFor().filter(s => group(s) !== 'cancelled');
-    const conf = list.filter(s => st.conflicts.has(s.id)).length;
-    if (st.tab === 'clients') {
-      const c = st.baseline.clients.get(id);
-      const addr = [c.address, c.address2, [c.city, c.state].filter(Boolean).join(', '), c.zip].filter(Boolean).join(' ');
-      const cgs = [...new Set(list.map(s => s.caregiverId).filter(x => x != null))].map(cgName).join(', ');
-      $('profile').innerHTML = `<div class="profile"><h2>${esc(c.name)} <span class="muted">· Client C${c.id}</span></h2><div class="grid">
-        <div><b>Address:</b> ${esc(addr || '—')}</div><div><b>Home:</b> ${esc(c.home || '—')}</div><div><b>Mobile:</b> ${esc(c.mobile || '—')}</div>
-        <div><b>Work:</b> ${esc(c.work || '—')}</div><div><b>Email:</b> ${esc(c.email || '—')}</div>
-        <div><b>Active shifts:</b> ${list.length} (${list.filter(s => s.caregiverId == null).length} open)</div>
-        <div style="grid-column:1/-1"><b>Caregivers:</b> ${esc(cgs || '—')}</div></div></div>`;
-    } else {
-      const g = st.baseline.caregivers.get(id);
-      const clients = [...new Set(list.map(s => s.clientId))].map(clName).join(', ');
-      $('profile').innerHTML = `<div class="profile"><h2>${esc(g.name)} <span class="muted">· Caregiver CG${g.id}</span></h2><div class="grid">
-        <div><b>Active shifts:</b> ${list.length}</div>${conf ? `<div class="conf">⚠ ${conf} overlapping shift(s)</div>` : ''}
-        <div style="grid-column:1/-1"><b>Clients:</b> ${esc(clients || '—')}</div></div></div>`;
-    }
-  }
-
-  /* ---------- Sunday–Saturday week ---------- */
-  function renderWeek() {
-    const ws = st.week; const days = [];
-    for (let i = 0; i < 7; i++) { const d = new Date(ws); d.setDate(ws.getDate() + i); days.push(d); }
-    const we = days[6];
-    $('weekLabel').textContent = `${MONTHS[ws.getMonth()]} ${ws.getDate()} – ${MONTHS[we.getMonth()]} ${we.getDate()}, ${we.getFullYear()} (Sun–Sat)`;
-    const showCancel = $('showCancelled').checked;
-    const list = shiftsFor().filter(s => showCancel || group(s) !== 'cancelled');
-    const todayKey = Core.dateKey(new Date());
-    $('week').innerHTML = days.map(d => {
-      const key = Core.dateKey(d); const next = new Date(d); next.setDate(d.getDate() + 1); const nextKey = Core.dateKey(next);
-      const dayShifts = list.filter(s => s.start < nextKey + 'T00:00' && s.end > key + 'T00:00').sort((a, b) => (a.start < b.start ? -1 : 1));
-      const cards = dayShifts.map(s => {
-        const cont = s.start < key + 'T00:00';
-        const who = st.tab === 'clients' ? cgName(s.caregiverId) : clName(s.clientId);
-        const g = group(s);
-        return `<button type="button" class="shift s-${g}" data-shift="${s.id}">
-          <div class="t">${cont ? '(cont.) ' : ''}${fmtTime(s.start)}–${fmtTime(s.end)}${s.edited ? ' <span class="edited" title="Edited by team">●</span>' : ''}${st.conflicts.has(s.id) ? ' <span class="conf" title="Caregiver double-booked">⚠</span>' : ''}</div>
-          <div>${esc(who)}</div><div class="muted">#${s.id} · ${esc(s.status)}</div></button>`;
-      }).join('');
-      return `<div class="day${key === todayKey ? ' today' : ''}"><h3>${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${d.getDate()}</h3>${cards || '<div class="muted">—</div>'}</div>`;
-    }).join('');
-  }
-  const shiftWeek = n => { st.week = new Date(st.week); st.week.setDate(st.week.getDate() + 7 * n); renderWeek(); };
-  $('prevWeek').addEventListener('click', () => shiftWeek(-1));
-  $('nextWeek').addEventListener('click', () => shiftWeek(1));
-  $('thisWeek').addEventListener('click', () => { st.week = Core.weekStartSunday(new Date()); renderWeek(); });
-  $('showCancelled').addEventListener('change', renderWeek);
-  $('week').addEventListener('click', e => { const b = e.target.closest('[data-shift]'); if (b) openEdit(Number(b.dataset.shift)); });
-
-  /* ---------- Open shifts ---------- */
-  function renderOpen() {
-    const q = $('openSearch').value.trim().toLowerCase();
-    const nowStamp = (() => { const d = new Date(); return `${Core.dateKey(d)}T${Core.pad(d.getHours())}:${Core.pad(d.getMinutes())}`; })();
-    const rows = [...st.view.shifts.values()]
-      .filter(s => s.caregiverId == null && group(s) !== 'cancelled')
-      .filter(s => $('openPast').checked || s.end > nowStamp)
-      .map(s => ({ s, c: st.baseline.clients.get(s.clientId) || {} }))
-      .filter(({ s, c }) => !q || `${c.name} ${c.city} ${c.zip} ${fmtDate(s.start)} #${s.id}`.toLowerCase().includes(q))
-      .sort((a, b) => (a.s.start < b.s.start ? -1 : 1));
-    $('openCount').textContent = `${rows.length} open shift(s)`;
-    $('openTable').innerHTML = `<thead><tr><th>Shift</th><th>When</th><th>Client</th><th>City</th><th>Phone</th><th>Status</th></tr></thead><tbody>` +
-      rows.map(({ s, c }) => `<tr class="click" tabindex="0" data-shift="${s.id}"><td>#${s.id}${s.edited ? ' <span class="edited">●</span>' : ''}</td><td>${esc(fmtRange(s))}</td><td>${esc(c.name)}</td><td>${esc(c.city || '')}</td><td>${esc(c.mobile || c.home || '')}</td><td>${esc(s.status)}</td></tr>`).join('') + '</tbody>';
-  }
-  $('openSearch').addEventListener('input', renderOpen);
-  $('openPast').addEventListener('change', renderOpen);
-  $('openTable').addEventListener('click', e => { const r = e.target.closest('[data-shift]'); if (r) openEdit(Number(r.dataset.shift)); });
-  $('openTable').addEventListener('keydown', e => { const r = e.target.closest('[data-shift]'); if (r && e.key === 'Enter') openEdit(Number(r.dataset.shift)); });
-
-  /* ---------- Change log ---------- */
-  function describe(c) {
-    switch (c.action) {
-      case 'assign': return `Assigned ${cgName(c.caregiverId)}`;
-      case 'unassign': return 'Removed caregiver (now open)';
-      case 'reschedule': return `Moved to ${fmtRange(c)}`;
-      case 'cancel': return 'Cancelled unstaffed shift';
-      case 'restore': return 'Restored cancelled shift';
-    }
-    return c.action;
-  }
-  function renderLog() {
-    const rej = new Map(st.view.rejected.map(r => [r.change.changeId, r.reason]));
-    const all = [...st.view.applied, ...st.view.rejected.map(r => r.change)].sort((a, b) => (a.ts < b.ts ? 1 : -1));
-    $('logTable').innerHTML = `<thead><tr><th>When</th><th>By</th><th>Shift</th><th>Client</th><th>Change</th><th>Result</th></tr></thead><tbody>` +
-      (all.map(c => { const s = st.baseline.shifts.get(c.shiftId);
-        return `<tr class="click" data-shift="${esc(c.shiftId)}"><td>${esc(new Date(c.ts).toLocaleString())}</td><td>${esc(c.by || '')}</td><td>#${esc(c.shiftId)}</td><td>${esc(s ? clName(s.clientId) : '?')}</td><td>${esc(describe(c))}</td><td>${rej.has(c.changeId) ? `<span class="conf">Not applied: ${esc(rej.get(c.changeId))}</span>` : 'Applied'}</td></tr>`; }).join('')
-        || '<tr><td colspan="6" class="muted">No team edits yet.</td></tr>') + '</tbody>';
-  }
-  $('logTable').addEventListener('click', e => { const r = e.target.closest('[data-shift]'); const id = r && Number(r.dataset.shift); if (id && st.baseline.shifts.has(id)) openEdit(id); });
-
-  /* ---------- Edit dialog ---------- */
-  function wouldConflict(shiftId, cgId, start, end) {
-    if (cgId == null) return [];
-    return [...st.view.shifts.values()].filter(o => o.id !== shiftId && o.caregiverId === cgId && group(o) !== 'cancelled' && o.start < end && o.end > start);
-  }
-  function checkWarn() {
-    const s = st.view.shifts.get(st.editing); if (!s) return;
-    const cg = $('editCaregiver').value ? Number($('editCaregiver').value) : null;
-    const start = $('editStart').value, end = $('editEnd').value;
-    const msgs = [];
-    if (start && end && end <= start) msgs.push('End must be after start.');
-    const hits = start && end ? wouldConflict(s.id, cg, start, end) : [];
-    if (hits.length) msgs.push(`⚠ ${cgName(cg)} is already booked: ` + hits.map(o => `#${o.id} ${clName(o.clientId)} ${fmtRange(o)}`).join('; '));
-    if (!canEdit()) msgs.push(GH.connected ? 'Editing is disabled because this CSV is not the team baseline.' : 'Connect GitHub to save edits.');
-    $('editWarn').textContent = msgs.join(' ');
-  }
-  function openEdit(id) {
-    const s = st.view.shifts.get(id); if (!s) return;
-    st.editing = id;
-    const c = st.baseline.clients.get(s.clientId) || {};
-    const g = group(s);
-    $('editTitle').textContent = `Shift #${s.id} · ${c.name || ''}`;
-    $('editInfo').textContent = `${fmtRange(s)} · ${s.status} · ${[c.address, c.city].filter(Boolean).join(', ')}`;
-    const cgs = [...st.baseline.caregivers.values()].sort((a, b) => a.name.localeCompare(b.name));
-    $('editCaregiver').innerHTML = '<option value="">— Unassigned (open shift) —</option>' + cgs.map(x => `<option value="${x.id}" ${x.id === s.caregiverId ? 'selected' : ''}>${esc(x.name)} (CG${x.id})</option>`).join('');
-    $('editStart').value = s.start; $('editEnd').value = s.end;
-    const ed = canEdit(); const cancelled = g === 'cancelled';
-    ['editCaregiver', 'editStart', 'editEnd'].forEach(k => { $(k).disabled = !ed || cancelled; });
-    $('saveEdit').disabled = !ed || cancelled;
-    $('cancelShiftBtn').hidden = cancelled; $('cancelShiftBtn').disabled = !ed || s.caregiverId != null;
-    $('cancelShiftBtn').title = s.caregiverId != null ? 'Only unstaffed shifts can be cancelled. Unassign the caregiver first.' : '';
-    $('restoreShiftBtn').hidden = !cancelled; $('restoreShiftBtn').disabled = !ed;
-    const hist = st.view.history.get(id) || [];
-    $('editHistory').innerHTML = `<li>Original: ${esc(fmtRange(st.baseline.shifts.get(id)))} · ${esc(cgName(st.baseline.shifts.get(id).caregiverId))} · ${esc(st.baseline.shifts.get(id).status)}</li>` +
-      hist.map(h => `<li>${esc(new Date(h.ts).toLocaleString())}${h.by ? ' · ' + esc(h.by) : ''}: ${esc(describe(h))}</li>`).join('');
-    checkWarn();
-    $('editDlg').showModal();
-  }
-  ['editCaregiver', 'editStart', 'editEnd'].forEach(k => $(k).addEventListener('input', checkWarn));
-  $('closeEdit').addEventListener('click', () => $('editDlg').close());
-
-  function newChange(action, extra) {
-    const rnd = crypto.getRandomValues(new Uint8Array(8));
-    const c = { v: 1, changeId: [...rnd].map(b => b.toString(16).padStart(2, '0')).join(''), ts: new Date().toISOString(), baseline: st.tag, action, shiftId: st.editing, ...extra };
-    if (GH.login) c.by = GH.login;
-    const err = Core.validateChange(c, st.baseline);
-    if (err) throw new Error('Change blocked by privacy/format check: ' + err);
-    return c;
-  }
-  async function push(changes) {
-    if (!changes.length) { $('editDlg').close(); return; }
-    st.busy = true; $('saveEdit').disabled = true;
-    try {
-      for (const c of changes) { await GH.commitChange(c); st.changes.push(c); }
-      recompute(); renderAll(); $('editDlg').close();
-      status(`Saved ${changes.length} change(s) to shift #${changes[0].shiftId}.`);
-      setTimeout(() => sync(true), 1500);
-    } catch (err) { $('editWarn').textContent = 'Save failed: ' + err.message; $('saveEdit').disabled = false; }
-    finally { st.busy = false; }
-  }
-  $('editForm').addEventListener('submit', async e => {
-    e.preventDefault();
-    if (!canEdit()) return;
-    const s = st.view.shifts.get(st.editing);
-    const cg = $('editCaregiver').value ? Number($('editCaregiver').value) : null;
-    const start = $('editStart').value, end = $('editEnd').value;
-    if (!start || !end || end <= start) { $('editWarn').textContent = 'End must be after start.'; return; }
-    const hits = wouldConflict(s.id, cg, start, end);
-    if (hits.length && !confirm(`${cgName(cg)} is already booked during this time. Save anyway?`)) return;
-    try {
-      const out = [];
-      if (start !== s.start || end !== s.end) out.push(newChange('reschedule', { start, end }));
-      if (cg !== s.caregiverId) out.push(cg == null ? newChange('unassign') : newChange('assign', { caregiverId: cg }));
-      await push(out);
-    } catch (err) { $('editWarn').textContent = err.message; }
-  });
-  $('cancelShiftBtn').addEventListener('click', async () => {
-    if (!confirm(`Cancel unstaffed shift #${st.editing}?`)) return;
-    try { await push([newChange('cancel')]); } catch (err) { $('editWarn').textContent = err.message; }
-  });
-  $('restoreShiftBtn').addEventListener('click', async () => {
-    try { await push([newChange('restore')]); } catch (err) { $('editWarn').textContent = err.message; }
-  });
-
-  GH.loadConfig().then(updateChrome);
+if(typeof document!=='undefined')(()=>{
+ const $=id=>document.getElementById(id),esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+ const st={base:null,hash:'',tag:'',changes:[],view:null,bad:new Set(),tab:'clients',sel:{clients:null,caregivers:null},week:Core.sunday(new Date()),editing:null,busy:false};
+ const nameC=id=>st.base.clients.get(id)?.name||'Unknown client',nameG=id=>id==null?'Unassigned':st.base.caregivers.get(id)?.name||'Unknown caregiver';
+ const group=s=>Core.statusGroup(s),status=x=>$('statusBar').textContent=x;
+ const fmtDate=d=>`${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${d.getDate()}`;
+ const fmtTime=s=>{const d=Core.toDate(s);return `${d.getHours()%12||12}:${Core.pad(d.getMinutes())}${d.getHours()<12?'a':'p'}`;};
+ const fmtRange=s=>`${fmtDate(Core.toDate(s.start))} ${fmtTime(s.start)}–${s.end.slice(0,10)!==s.start.slice(0,10)?fmtDate(Core.toDate(s.end))+' ':''}${fmtTime(s.end)}`;
+ const canEdit=()=>GH.connected&&!!GH.cfg.baselineHash&&st.hash===GH.cfg.baselineHash;
+ function banner(html){$('banner').hidden=!html;$('banner').innerHTML=html||'';}
+ function recompute(){st.view=Core.applyChanges(st.base,st.changes,st.tag);st.bad=Core.conflicts(st.view.shifts);}
+ function chrome(){ $('connectBtn').textContent=GH.connected?`GitHub: ${GH.login}`:'Connect GitHub';$('syncBtn').disabled=!st.base;
+   if(!st.base)return;if(!GH.cfg.owner||!GH.cfg.repo)return banner('Configure repository owner and name in config.json. Viewing only.');
+   if(!GH.cfg.baselineHash)return banner(`No baseline set. <button id="setBaseBtn" class="btn" ${GH.connected?'':'disabled'}>Set uploaded CSV as team baseline</button>`);
+   if(st.hash!==GH.cfg.baselineHash)return banner('CSV differs from team baseline. Shared changes hidden and editing disabled.');
+   if(st.view?.rejected.length)return banner(`${st.view.rejected.length} change(s) could not be applied; review Change Log.`);
+   banner(GH.connected?'':'Viewing shared schedule. Connect GitHub to edit.');}
+ async function sync(quiet=false){if(!st.base)return;chrome();if(!GH.cfg.owner||!GH.cfg.repo||st.hash!==GH.cfg.baselineHash){recompute();render();return;}
+   try{if(!quiet)status('Syncing…');st.changes=await GH.listChanges();recompute();status(`Synced ${new Date().toLocaleTimeString()} · ${st.view.applied.length} edits`);}catch(e){status('Sync failed: '+e.message);}chrome();render();}
+ $('csvInput').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{const buf=await f.arrayBuffer(),text=new TextDecoder().decode(buf),base=Core.buildBaseline(text);
+   const digest=await crypto.subtle.digest('SHA-256',buf);st.hash=[...new Uint8Array(digest)].map(x=>x.toString(16).padStart(2,'0')).join('');st.tag=st.hash.slice(0,12);
+   st.base=base;st.changes=[];st.sel={clients:null,caregivers:null};recompute();$('empty').hidden=true;$('app').hidden=false;
+   status(`Loaded ${base.shifts.size} shifts · ${base.clients.size} clients · ${base.caregivers.size} caregivers. CSV stays local.`);await sync();}
+   catch(err){banner(esc('CSV error: '+err.message));}});
+ $('syncBtn').addEventListener('click',()=>sync());
+ $('banner').addEventListener('click',async e=>{if(e.target.id!=='setBaseBtn')return;if(!confirm('Set this exact CSV as the team baseline?'))return;
+   try{await GH.setBaseline(st.hash);await sync();}catch(err){status(err.message);}});
+ $('connectBtn').addEventListener('click',()=>{$('connectMsg').textContent='';$('tokenInput').value='';$('connectDlg').showModal();});
+ $('closeConnect').addEventListener('click',()=>$('connectDlg').close());
+ $('disconnectBtn').addEventListener('click',()=>{GH.disconnect();$('connectDlg').close();chrome();render();});
+ $('connectForm').addEventListener('submit',async e=>{e.preventDefault();try{await GH.connect($('tokenInput').value);$('tokenInput').value='';$('connectDlg').close();await sync();}catch(err){GH.disconnect();$('connectMsg').textContent=err.message;}});
+ document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{st.tab=b.dataset.tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));render();}));
+ function render(){if(!st.base||!st.view)return;const people=st.tab==='clients'||st.tab==='caregivers';$('peopleView').hidden=!people;$('openView').hidden=st.tab!=='open';$('logView').hidden=st.tab!=='log';
+   if(people){renderList();renderProfile();renderWeek();}else if(st.tab==='open')renderOpen();else renderLog();}
+ function renderList(){const src=st.tab==='clients'?st.base.clients:st.base.caregivers,q=$('search').value.toLowerCase();const arr=[...src.values()].filter(p=>[p.name,p.id,p.city,p.address,p.home,p.mobile].join(' ').toLowerCase().includes(q));
+   if(st.sel[st.tab]==null&&arr.length)st.sel[st.tab]=arr[0].id;
+   $('peopleList').innerHTML=arr.map(p=>`<li tabindex="0" data-id="${p.id}" class="${st.sel[st.tab]===p.id?'sel':''}"><span>${esc(p.name)}</span><span class="id">${st.tab==='clients'?'C':'CG'}${p.id}</span></li>`).join('');}
+ $('search').addEventListener('input',renderList);
+ function pick(e){const li=e.target.closest('[data-id]');if(!li)return;st.sel[st.tab]=Number(li.dataset.id);render();}
+ $('peopleList').addEventListener('click',pick);$('peopleList').addEventListener('keydown',e=>{if(e.key==='Enter')pick(e);});
+ function personShifts(){const key=st.tab==='clients'?'clientId':'caregiverId';return [...st.view.shifts.values()].filter(s=>s[key]===st.sel[st.tab]);}
+ function renderProfile(){const id=st.sel[st.tab];if(!id){$('profile').innerHTML='';return;}const p=(st.tab==='clients'?st.base.clients:st.base.caregivers).get(id);if(!p)return;
+   const active=personShifts().filter(s=>group(s)!=='cancelled');const fields=st.tab==='clients'?[['Address',[p.address,p.address2,p.city,p.state,p.zip].filter(Boolean).join(', ')],['Home',p.home],['Mobile',p.mobile],['Work',p.work],['Email',p.email]]:[];
+   $('profile').innerHTML=`<div class="profile"><h2>${esc(p.name)} <span class="muted">${st.tab==='clients'?'C':'CG'}${id}</span></h2><div class="grid">${fields.map(([k,v])=>`<div><b>${k}:</b> ${esc(v||'—')}</div>`).join('')}<div><b>Active shifts:</b> ${active.length}</div></div></div>`;}
+ function weekDays(){return Array.from({length:7},(_,i)=>{const d=new Date(st.week);d.setDate(d.getDate()+i);return d;});}
+ function setWeek(n){st.week.setDate(st.week.getDate()+7*n);render();}
+ $('prevWeek').addEventListener('click',()=>setWeek(-1));$('nextWeek').addEventListener('click',()=>setWeek(1));
+ $('openPrev').addEventListener('click',()=>setWeek(-1));$('openNext').addEventListener('click',()=>setWeek(1));
+ for(const id of ['thisWeek','openToday'])$(id).addEventListener('click',()=>{st.week=Core.sunday(new Date());render();});
+ $('showCancelled').addEventListener('change',renderWeek);
+ function renderWeek(){const days=weekDays(),last=days[6];$('weekLabel').textContent=`${fmtDate(days[0])} – ${fmtDate(last)} ${last.getFullYear()} (Sun–Sat)`;
+   const shifts=personShifts().filter(s=>$('showCancelled').checked||group(s)!=='cancelled');
+   $('week').innerHTML=days.map(d=>{const day=Core.dateKey(d),next=new Date(d);next.setDate(d.getDate()+1);const nextKey=Core.dateKey(next)+'T00:00';
+     const hits=shifts.filter(s=>s.start<nextKey&&s.end>day+'T00:00').sort((a,b)=>a.start.localeCompare(b.start));
+     return `<div class="day"><h3>${fmtDate(d)}</h3>${hits.map(s=>`<button class="shift s-${group(s)}" data-shift="${s.id}"><b>${fmtTime(s.start)}–${fmtTime(s.end)}</b><div>${esc(st.tab==='clients'?nameG(s.caregiverId):nameC(s.clientId))}</div><small>#${s.id} · ${esc(s.status)}${s.completion?' · '+(s.completion==='payroll_only'?'Payroll only':'Completed'):''}${st.bad.has(s.id)?' ⚠':''}</small></button>`).join('')||'—'}</div>`;}).join('');}
+ $('week').addEventListener('click',e=>{const el=e.target.closest('[data-shift]');if(el)openEdit(+el.dataset.shift);});
+ function renderOpen(){const days=weekDays(),end=new Date(days[6]);end.setDate(end.getDate()+1);const lo=Core.dateKey(days[0])+'T00:00',hi=Core.dateKey(end)+'T00:00';
+   $('openWeekLabel').textContent=`${fmtDate(days[0])} – ${fmtDate(days[6])} (Sun–Sat)`;
+   const q=$('openSearch').value.toLowerCase(),byClient=new Map();
+   for(const s of st.view.shifts.values()){
+     if(s.caregiverId!=null||group(s)==='cancelled'||group(s)!=='open'||s.start>=hi||s.end<=lo||s.clientId==null)continue;
+     if(!byClient.has(s.clientId))byClient.set(s.clientId,[]);byClient.get(s.clientId).push(s);
+   }
+   const clients=[...byClient].map(([id,shifts])=>({p:st.base.clients.get(id),shifts})).filter(({p})=>[p.name,p.id,p.city,p.zip].join(' ').toLowerCase().includes(q)).sort((a,b)=>a.p.name.localeCompare(b.p.name));
+   const count=clients.reduce((n,x)=>n+x.shifts.length,0);$('openCount').textContent=`${clients.length} clients · ${count} open shifts`;
+   $('openTable').innerHTML=`<thead><tr><th>Client</th>${days.map(d=>`<th>${fmtDate(d)}</th>`).join('')}<th>Total</th></tr></thead><tbody>`+
+     clients.map(({p,shifts})=>`<tr><th>${esc(p.name)} <small class="muted">C${p.id}<br>${esc(p.city||'')}</small></th>${days.map(d=>{
+       const day=Core.dateKey(d),next=new Date(d);next.setDate(d.getDate()+1);const matches=shifts.filter(s=>s.start<Core.dateKey(next)+'T00:00'&&s.end>day+'T00:00').sort((a,b)=>a.start.localeCompare(b.start));
+       return `<td>${matches.length?`<b>${matches.length} open</b><br>`+matches.map(s=>`<button class="btn" data-shift="${s.id}" title="Edit shift #${s.id}">#${s.id} ${fmtTime(s.start)}–${fmtTime(s.end)}</button>`).join('<br>'):'—'}</td>`;}).join('')}<td><b>${shifts.length}</b></td></tr>`).join('')+'</tbody>';
+ }
+ $('openSearch').addEventListener('input',renderOpen);
+ $('openTable').addEventListener('click',e=>{const el=e.target.closest('[data-shift]');if(el)openEdit(+el.dataset.shift);});
+ function description(c){switch(c.action){case 'assign':return 'Assigned '+nameG(c.caregiverId);case 'unassign':return 'Unassigned caregiver';
+   case 'shift_time':return `Time changed ${c.startDelta} / ${c.endDelta} minutes from original`;case 'reschedule':return 'Legacy absolute time change';
+   case 'cancel_caregiver':return 'Cancelled by caregiver';case 'cancel_client':return 'Cancelled by client';case 'cancel':return 'Cancelled by office';
+   case 'complete':return 'Completed';case 'payroll_only':return 'Payroll only / no billing';case 'clear_completion':return 'Completion cleared';case 'restore':return 'Restored';default:return c.action;}}
+ function renderLog(){const rejects=new Map(st.view.rejected.map(x=>[x.change.changeId,x.reason]));const all=[...st.view.applied,...st.view.rejected.map(x=>x.change)].sort((a,b)=>b.ts.localeCompare(a.ts));
+   $('logTable').innerHTML='<thead><tr><th>When</th><th>By</th><th>Shift</th><th>Client</th><th>Change</th><th>Result</th></tr></thead><tbody>'+all.map(c=>`<tr><td>${esc(new Date(c.ts).toLocaleString())}</td><td>${esc(c.by||'')}</td><td>#${c.shiftId}</td><td>${esc(nameC(st.base.shifts.get(c.shiftId)?.clientId))}</td><td>${esc(description(c))}</td><td>${esc(rejects.get(c.changeId)||'Applied')}</td></tr>`).join('')+'</tbody>';}
+ function conflicts(id,cg,start,end){return cg==null?[]:[...st.view.shifts.values()].filter(s=>s.id!==id&&s.caregiverId===cg&&group(s)!=='cancelled'&&s.start<end&&s.end>start);}
+ function warning(){const s=st.view.shifts.get(st.editing);if(!s)return;const cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
+   const hits=conflicts(s.id,cg,a,b);$('editWarn').textContent=[!canEdit()?'Connect GitHub and upload the team baseline to edit.':'',a&&b&&b<=a?'End must be after start.':'',hits.length?`⚠ Caregiver overlaps ${hits.map(x=>'#'+x.id).join(', ')}`:''].filter(Boolean).join(' ');}
+ function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
+   $('editTitle').textContent=`Shift #${id} · ${nameC(s.clientId)}`;$('editInfo').textContent=`${fmtRange(s)} · ${s.status}${s.completion?' · '+s.completion:''}`;
+   $('editCaregiver').innerHTML='<option value="">— Unassigned —</option>'+[...st.base.caregivers.values()].map(g=>`<option value="${g.id}" ${g.id===s.caregiverId?'selected':''}>${esc(g.name)} (CG${g.id})</option>`).join('');
+   $('editStart').value=s.start;$('editEnd').value=s.end;
+   for(const k of ['editCaregiver','editStart','editEnd'])$(k).disabled=!ed||cancelled;
+   $('saveEdit').disabled=!ed||cancelled;
+   $('cancelReason').value='';$('cancelReason').hidden=cancelled;
+   $('cancelReason').querySelector('[value="cancel_caregiver"]').disabled=s.caregiverId==null;
+   $('cancelReason').querySelector('[value="cancel"]').disabled=s.caregiverId!=null;
+   $('cancelShiftBtn').hidden=cancelled;$('cancelShiftBtn').disabled=!ed;
+   $('restoreShiftBtn').hidden=!cancelled;$('restoreShiftBtn').disabled=!ed;
+   for(const k of ['completeShiftBtn','payrollOnlyBtn']){$(k).hidden=cancelled;$(k).disabled=!ed||s.caregiverId==null;}
+   $('clearCompletionBtn').hidden=cancelled||!s.completion;$('clearCompletionBtn').disabled=!ed;
+   $('editHistory').innerHTML=`<li>Original: ${esc(fmtRange(st.base.shifts.get(id)))}</li>`+(st.view.history.get(id)||[]).map(c=>`<li>${esc(new Date(c.ts).toLocaleString())}: ${esc(description(c))}</li>`).join('');
+   warning();$('editDlg').showModal();}
+ for(const k of ['editCaregiver','editStart','editEnd'])$(k).addEventListener('input',warning);
+ $('closeEdit').addEventListener('click',()=>$('editDlg').close());
+ function make(action,extra={}){const bytes=crypto.getRandomValues(new Uint8Array(8)),c={v:1,changeId:[...bytes].map(b=>b.toString(16).padStart(2,'0')).join(''),ts:new Date().toISOString(),baseline:st.tag,action,shiftId:st.editing,...extra};
+   if(GH.login)c.by=GH.login;const err=Core.validateChange(c,st.base);if(err)throw Error(err);return c;}
+ async function push(changes){if(!canEdit())throw Error('Not connected to team baseline');if(!changes.length){$('editDlg').close();return;}st.busy=true;
+   try{for(const c of changes){await GH.commitChange(c);st.changes.push(c);}recompute();render();$('editDlg').close();status('Saved '+changes.length+' change(s)');setTimeout(()=>sync(true),1200);}
+   catch(e){$('editWarn').textContent='Save failed: '+e.message;}finally{st.busy=false;}}
+ $('editForm').addEventListener('submit',async e=>{e.preventDefault();const s=st.view.shifts.get(st.editing),cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
+   if(!a||!b||b<=a){$('editWarn').textContent='Invalid time range';return;}const hits=conflicts(s.id,cg,a,b);if(hits.length&&!confirm('Caregiver is double-booked. Save anyway?'))return;
+   const out=[];try{if(a!==s.start||b!==s.end){const base=st.base.shifts.get(s.id);out.push(make('shift_time',{startDelta:Core.diffMinutes(a,base.start),endDelta:Core.diffMinutes(b,base.end)}));}
+     if(cg!==s.caregiverId)out.push(cg==null?make('unassign'):make('assign',{caregiverId:cg}));await push(out);}catch(err){$('editWarn').textContent=err.message;}});
+ $('cancelShiftBtn').addEventListener('click',async()=>{const s=st.view.shifts.get(st.editing),reason=$('cancelReason').value;
+   if(!reason){$('editWarn').textContent='Select a cancellation reason.';return;}
+   if((reason==='cancel_caregiver'&&s.caregiverId==null)||(reason==='cancel'&&s.caregiverId!=null)){$('editWarn').textContent='Reason does not match staffing status.';return;}
+   if(!confirm(`Cancel shift #${s.id} (${reason.replace('cancel_','')})?`))return;try{await push([make(reason)]);}catch(err){$('editWarn').textContent=err.message;}});
+ $('restoreShiftBtn').addEventListener('click',async()=>{if(confirm('Restore this shift?'))await push([make('restore')]);});
+ for(const [id,action,question] of [['completeShiftBtn','complete','Confirm caregiver attended this shift?'],['payrollOnlyBtn','payroll_only','Confirm caregiver attended and this is payroll only, no billing?'],['clearCompletionBtn','clear_completion','Clear completion status?']])$(id).addEventListener('click',async()=>{if(confirm(question))await push([make(action)]);});
+ GH.loadConfig().then(()=>{chrome();setInterval(()=>{if(st.base&&!st.busy&&document.visibilityState==='visible')sync(true);},Math.max(20,GH.cfg.pollSeconds||60)*1000);});
 })();
