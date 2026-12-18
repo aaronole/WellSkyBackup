@@ -1,110 +1,461 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<title>Stonebridge Scheduler</title>
-<link rel="stylesheet" href="styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Stonebridge Scheduler</title>
+  <link rel="stylesheet" href="styles.css">
+
+  <style>
+    [hidden] {
+      display: none !important;
+    }
+
+    #openTable td {
+      vertical-align: top;
+      min-width: 100px;
+    }
+
+    #openTable td .btn {
+      font-size: 12px;
+      padding: 3px 5px;
+      margin: 2px 0;
+    }
+
+    #openTable th:first-child {
+      min-width: 160px;
+    }
+
+    .toolbar {
+      flex-wrap: wrap;
+    }
+
+    /* PRINT SCHEDULE + DEACTIVATE CLIENT */
+
+    .profile-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+
+    .btn.danger {
+      color: #b42318;
+      border-color: #b42318;
+    }
+
+    .deactivated {
+      opacity: 0.65;
+    }
+
+    .notice {
+      color: #b42318;
+      font-weight: 600;
+    }
+  </style>
 </head>
+
 <body>
+
 <header class="topbar">
   <div class="brand">Stonebridge Scheduler</div>
+
   <div class="topactions">
-    <label class="btn primary" for="csvInput">Upload schedule CSV</label>
-    <input id="csvInput" type="file" accept=".csv,text/csv" hidden>
-    <button id="syncBtn" class="btn" type="button" disabled>Sync</button>
-    <button id="connectBtn" class="btn" type="button">Connect GitHub</button>
+    <label class="btn primary" for="csvInput">
+      Upload schedule CSV
+    </label>
+
+    <input
+      id="csvInput"
+      type="file"
+      accept=".csv,text/csv"
+      hidden
+    >
+
+    <button id="syncBtn" class="btn" disabled>
+      Sync
+    </button>
+
+    <button id="connectBtn" class="btn">
+      Connect GitHub
+    </button>
   </div>
 </header>
-<div id="statusBar" class="statusbar" aria-live="polite"></div>
+
+<div
+  id="statusBar"
+  class="statusbar"
+  aria-live="polite">
+</div>
+
 <div id="banner" class="banner" hidden></div>
 
 <main id="empty" class="empty">
   <h1>Upload the team schedule CSV to begin</h1>
-  <p>The CSV is read only in this browser tab. It is never uploaded to GitHub or saved on this computer.
-  Only shift, client, and caregiver ID numbers and new shift times are shared with the team.</p>
+
+  <p>
+    Client and caregiver details stay in this browser tab.
+    GitHub stores only coded edits.
+    Do not commit the CSV to your repository.
+  </p>
 </main>
 
 <main id="app" hidden>
-  <nav class="tabs" role="tablist">
-    <button type="button" class="tab active" data-tab="clients">Clients</button>
-    <button type="button" class="tab" data-tab="caregivers">Caregivers</button>
-    <button type="button" class="tab" data-tab="open">Open Shifts</button>
-    <button type="button" class="tab" data-tab="log">Change Log</button>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="clients">
+      Clients
+    </button>
+
+    <button class="tab" data-tab="caregivers">
+      Caregivers
+    </button>
+
+    <button class="tab" data-tab="open">
+      Open Shifts
+    </button>
+
+    <button class="tab" data-tab="log">
+      Change Log
+    </button>
   </nav>
 
+  <!-- CLIENTS AND CAREGIVERS -->
+
   <section id="peopleView" class="split">
+
     <aside class="list">
-      <input id="search" type="search" placeholder="Search name, ID, phone, city…" aria-label="Search">
+
+      <input
+        id="search"
+        type="search"
+        placeholder="Search names, IDs, city…"
+      >
+
+      <!-- SHOW DEACTIVATED CLIENTS (Clients tab only) -->
+
+      <label class="chk" id="deactivatedFilter">
+        <input
+          id="showDeactivated"
+          type="checkbox">
+        Show deactivated clients
+      </label>
+
       <ul id="peopleList"></ul>
+
     </aside>
+
     <section class="detail">
+
       <div id="profile"></div>
+
       <div class="weeknav">
-        <button id="prevWeek" class="btn" type="button">◀ Prev</button>
-        <button id="thisWeek" class="btn" type="button">This week</button>
-        <button id="nextWeek" class="btn" type="button">Next ▶</button>
-        <span id="weekLabel" class="weeklabel"></span>
-        <label class="chk"><input id="showCancelled" type="checkbox"> Show cancelled</label>
+
+        <button id="prevWeek" class="btn">
+          ◀ Prev
+        </button>
+
+        <button id="thisWeek" class="btn">
+          This week
+        </button>
+
+        <button id="nextWeek" class="btn">
+          Next ▶
+        </button>
+
+        <span
+          id="weekLabel"
+          class="weeklabel">
+        </span>
+
+        <label class="chk">
+          <input
+            id="showCancelled"
+            type="checkbox">
+          Show cancelled
+        </label>
+
       </div>
+
       <div id="week" class="week"></div>
+
     </section>
+
   </section>
+
+  <!-- COMPACT OPEN SHIFTS VIEW -->
 
   <section id="openView" hidden>
+
     <div class="toolbar">
-      <input id="openSearch" type="search" placeholder="Filter by client, city, date…" aria-label="Filter open shifts">
-      <label class="chk"><input id="openPast" type="checkbox"> Include past shifts</label>
+
+      <input
+        id="openSearch"
+        type="search"
+        placeholder="Filter client, city, ID…"
+      >
+
+      <button id="openPrev" class="btn">
+        ◀ Prev
+      </button>
+
+      <button id="openToday" class="btn">
+        This week
+      </button>
+
+      <button id="openNext" class="btn">
+        Next ▶
+      </button>
+
+      <strong id="openWeekLabel"></strong>
+
       <span id="openCount"></span>
+
     </div>
-    <div class="tablewrap"><table id="openTable"></table></div>
+
+    <div class="tablewrap">
+
+      <table id="openTable"></table>
+
+    </div>
+
   </section>
+
+  <!-- CHANGE LOG -->
 
   <section id="logView" hidden>
-    <div class="tablewrap"><table id="logTable"></table></div>
+
+    <div class="tablewrap">
+
+      <table id="logTable"></table>
+
+    </div>
+
   </section>
+
 </main>
 
+<!-- SHIFT EDITING WINDOW -->
+
 <dialog id="editDlg">
-  <form id="editForm" method="dialog">
+
+  <form id="editForm">
+
     <h2 id="editTitle"></h2>
-    <div id="editInfo" class="muted"></div>
-    <label>Caregiver
+
+    <div
+      id="editInfo"
+      class="muted">
+    </div>
+
+    <!-- CAREGIVER ASSIGNMENT -->
+
+    <label>
+      Caregiver
+
       <select id="editCaregiver"></select>
+
     </label>
+
+    <!-- SHIFT TIMES -->
+
     <div class="row2">
-      <label>Start <input id="editStart" type="datetime-local" required></label>
-      <label>End <input id="editEnd" type="datetime-local" required></label>
+
+      <label>
+        Start
+
+        <input
+          id="editStart"
+          type="datetime-local"
+          required>
+      </label>
+
+      <label>
+        End
+
+        <input
+          id="editEnd"
+          type="datetime-local"
+          required>
+      </label>
+
     </div>
-    <div id="editWarn" class="warn" aria-live="polite"></div>
-    <details><summary>Shift history</summary><ul id="editHistory"></ul></details>
+
+    <div
+      id="editWarn"
+      class="warn"
+      aria-live="polite">
+    </div>
+
+    <!-- SHIFT HISTORY -->
+
+    <details>
+
+      <summary>Shift history</summary>
+
+      <ul id="editHistory"></ul>
+
+    </details>
+
+    <!-- CANCELLATION TRACKING -->
+
     <div class="dlgactions">
-      <button id="cancelShiftBtn" class="btn danger" type="button">Cancel shift</button>
-      <button id="restoreShiftBtn" class="btn" type="button">Restore shift</button>
-      <span class="grow"></span>
-      <button id="closeEdit" class="btn" type="button">Close</button>
-      <button id="saveEdit" class="btn primary" type="submit">Save</button>
+
+      <label>
+        Cancellation reason
+
+        <select id="cancelReason">
+
+          <option value="">
+            Choose a reason…
+          </option>
+
+          <option value="cancel_caregiver">
+            Cancelled by caregiver
+          </option>
+
+          <option value="cancel_client">
+            Cancelled by client
+          </option>
+
+          <option value="cancel">
+            Cancelled by office (unstaffed)
+          </option>
+
+        </select>
+
+      </label>
+
+      <button
+        id="cancelShiftBtn"
+        type="button"
+        class="btn danger">
+        Cancel shift
+      </button>
+
+      <button
+        id="restoreShiftBtn"
+        type="button"
+        class="btn">
+        Restore
+      </button>
+
     </div>
+
+    <!-- SHIFT COMPLETION TRACKING -->
+
+    <div class="dlgactions">
+
+      <button
+        id="completeShiftBtn"
+        type="button"
+        class="btn">
+        ✓ Completed
+      </button>
+
+      <button
+        id="payrollOnlyBtn"
+        type="button"
+        class="btn">
+        Payroll only / no billing
+      </button>
+
+      <button
+        id="clearCompletionBtn"
+        type="button"
+        class="btn">
+        Clear completion
+      </button>
+
+    </div>
+
+    <!-- SAVE / CLOSE -->
+
+    <div class="dlgactions">
+
+      <span class="grow"></span>
+
+      <button
+        id="closeEdit"
+        type="button"
+        class="btn">
+        Close
+      </button>
+
+      <button
+        id="saveEdit"
+        type="submit"
+        class="btn primary">
+        Save assignment/time
+      </button>
+
+    </div>
+
   </form>
+
 </dialog>
 
+<!-- GITHUB CONNECTION WINDOW -->
+
 <dialog id="connectDlg">
-  <form id="connectForm" method="dialog">
-    <h2>Connect to GitHub</h2>
-    <p class="muted">Paste your fine-grained personal access token. It must have access to this repository only,
-      with <b>Contents: Read and write</b>. It stays in this tab only and is cleared when the tab closes.</p>
-    <label>Token <input id="tokenInput" type="password" autocomplete="off" required></label>
-    <div id="connectMsg" class="warn"></div>
-    <div class="dlgactions">
-      <button id="disconnectBtn" class="btn" type="button">Disconnect</button>
-      <span class="grow"></span>
-      <button id="closeConnect" class="btn" type="button">Close</button>
-      <button class="btn primary" type="submit">Connect</button>
+
+  <form id="connectForm">
+
+    <h2>Connect GitHub</h2>
+
+    <p class="muted">
+      Use a fine-grained token with Contents:
+      Read and write on this repository only.
+      The token stays in this tab.
+    </p>
+
+    <label>
+      Token
+
+      <input
+        id="tokenInput"
+        type="password"
+        autocomplete="off"
+        required>
+    </label>
+
+    <div
+      id="connectMsg"
+      class="warn">
     </div>
+
+    <div class="dlgactions">
+
+      <button
+        id="disconnectBtn"
+        class="btn"
+        type="button">
+        Disconnect
+      </button>
+
+      <span class="grow"></span>
+
+      <button
+        id="closeConnect"
+        class="btn"
+        type="button">
+        Close
+      </button>
+
+      <button
+        class="btn primary"
+        type="submit">
+        Connect
+      </button>
+
+    </div>
+
   </form>
+
 </dialog>
 
 <script src="app.js"></script>
+
 </body>
 </html>
