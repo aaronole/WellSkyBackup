@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "changeId": "1c18f7e6f16ab59b",
+  "ts": "2026-12-20T22:15:45.288Z",
+  "baseline": "df6049832598",
+  "action": "cancel_client",
+  "shiftId": 413,
+  "by": "aaronole"
+}
