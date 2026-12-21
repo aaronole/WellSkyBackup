@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "changeId": "0b40f61cd34dc65d",
+  "ts": "2026-12-21T14:26:21.604Z",
+  "baseline": "df6049832598",
+  "action": "cancel_caregiver",
+  "shiftId": 400,
+  "by": "aaronole"
+}
