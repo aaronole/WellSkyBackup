@@ -113,7 +113,7 @@ if(typeof document!=='undefined')(()=>{
  const group=s=>Core.statusGroup(s),status=x=>$('statusBar').textContent=x;
  const fmtDate=d=>`${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${d.getDate()}`;
  const fmtTime=s=>{const d=Core.toDate(s);return `${d.getHours()%12||12}:${Core.pad(d.getMinutes())}${d.getHours()<12?'a':'p'}`;};
- const fmtRange=s=>`${fmtDate(Core.toDate(s.start))} ${fmtTime(s.start)}â€“${s.end.slice(0,10)!==s.start.slice(0,10)?fmtDate(Core.toDate(s.end))+' ':''}${fmtTime(s.end)}`;
+ const fmtRange=s=>`${fmtDate(Core.toDate(s.start))} ${fmtTime(s.start)}\u2013${s.end.slice(0,10)!==s.start.slice(0,10)?fmtDate(Core.toDate(s.end))+' ':''}${fmtTime(s.end)}`;
  const canEdit=()=>GH.connected&&!!GH.cfg.baselineHash&&st.hash===GH.cfg.baselineHash;
  function banner(html){$('banner').hidden=!html;$('banner').innerHTML=html||'';}
  function recompute(){st.view=Core.applyChanges(st.base,st.changes,st.tag);st.bad=Core.conflicts(new Map([...st.view.shifts].filter(([,s])=>!st.view.inactive.has(s.clientId))));}
@@ -124,11 +124,11 @@ if(typeof document!=='undefined')(()=>{
    if(st.view?.rejected.length)return banner(`${st.view.rejected.length} change(s) could not be applied; review Change Log.`);
    banner(GH.connected?'':'Viewing shared schedule. Connect GitHub to edit.');}
  async function sync(quiet=false){if(!st.base)return;chrome();if(!GH.cfg.owner||!GH.cfg.repo||st.hash!==GH.cfg.baselineHash){recompute();render();return;}
-   try{if(!quiet)status('Syncingâ€¦');st.changes=await GH.listChanges();recompute();status(`Synced ${new Date().toLocaleTimeString()} Â· ${st.view.applied.length} edits`);}catch(e){status('Sync failed: '+e.message);}chrome();render();}
+   try{if(!quiet)status('Syncing\u2026');st.changes=await GH.listChanges();recompute();status(`Synced ${new Date().toLocaleTimeString()} \u00b7 ${st.view.applied.length} edits`);}catch(e){status('Sync failed: '+e.message);}chrome();render();}
  $('csvInput').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{const buf=await f.arrayBuffer(),text=new TextDecoder().decode(buf),base=Core.buildBaseline(text);
    const digest=await crypto.subtle.digest('SHA-256',buf);st.hash=[...new Uint8Array(digest)].map(x=>x.toString(16).padStart(2,'0')).join('');st.tag=st.hash.slice(0,12);
    st.base=base;st.changes=[];st.sel={clients:null,caregivers:null};recompute();$('empty').hidden=true;$('app').hidden=false;
-   status(`Loaded ${base.shifts.size} shifts Â· ${base.clients.size} clients Â· ${base.caregivers.size} caregivers. CSV stays local.`);await sync();}
+   status(`Loaded ${base.shifts.size} shifts \u00b7 ${base.clients.size} clients \u00b7 ${base.caregivers.size} caregivers. CSV stays local.`);await sync();}
    catch(err){banner(esc('CSV error: '+err.message));}});
  $('syncBtn').addEventListener('click',()=>sync());
  $('banner').addEventListener('click',async e=>{if(e.target.id!=='setBaseBtn')return;if(!confirm('Set this exact CSV as the team baseline?'))return;
@@ -156,7 +156,7 @@ if(typeof document!=='undefined')(()=>{
    const actions=st.tab==='clients'
      ?`<button id="toggleClientBtn" type="button" class="btn ${inactive?'':'danger'}" ${canEdit()?'':'disabled'}>${inactive?'Reactivate Client':'Deactivate Client'}</button>`
      :`<button id="printScheduleBtn" type="button" class="btn primary">Print Schedule</button>`;
-   $('profile').innerHTML=`<div class="profile"><h2>${esc(p.name)} <span class="muted">${st.tab==='clients'?'C':'CG'}${id}</span>${inactive?' <span class="notice">INACTIVE</span>':''}</h2><div class="grid">${fields.map(([k,v])=>`<div><b>${k}:</b> ${esc(v||'â€”')}</div>`).join('')}<div><b>Active shifts:</b> ${active.length}</div></div><div class="profile-actions">${actions}</div>${inactive?'<p class="muted">This client is hidden from schedules and Open Shifts. Reactivate to show their visits again.</p>':''}</div>`;}
+   $('profile').innerHTML=`<div class="profile"><h2>${esc(p.name)} <span class="muted">${st.tab==='clients'?'C':'CG'}${id}</span>${inactive?' <span class="notice">INACTIVE</span>':''}</h2><div class="grid">${fields.map(([k,v])=>`<div><b>${k}:</b> ${esc(v||'\u2014')}</div>`).join('')}<div><b>Active shifts:</b> ${active.length}</div></div><div class="profile-actions">${actions}</div>${inactive?'<p class="muted">This client is hidden from schedules and Open Shifts. Reactivate to show their visits again.</p>':''}</div>`;}
  $('profile').addEventListener('click',async e=>{
    if(e.target.id==='printScheduleBtn'){printSchedule();return;}
    if(e.target.id!=='toggleClientBtn'||!canEdit())return;
@@ -174,25 +174,25 @@ if(typeof document!=='undefined')(()=>{
  $('openPrev').addEventListener('click',()=>setWeek(-1));$('openNext').addEventListener('click',()=>setWeek(1));
  for(const id of ['thisWeek','openToday'])$(id).addEventListener('click',()=>{st.week=Core.sunday(new Date());render();});
  $('showCancelled').addEventListener('change',renderWeek);
- function renderWeek(){const days=weekDays(),last=days[6];$('weekLabel').textContent=`${fmtDate(days[0])} â€“ ${fmtDate(last)} ${last.getFullYear()} (Sunâ€“Sat)`;
+ function renderWeek(){const days=weekDays(),last=days[6];$('weekLabel').textContent=`${fmtDate(days[0])} \u2013 ${fmtDate(last)} ${last.getFullYear()} (Sun\u2013Sat)`;
    const shifts=personShifts().filter(s=>$('showCancelled').checked||group(s)!=='cancelled');
    $('week').innerHTML=days.map(d=>{const day=Core.dateKey(d),next=new Date(d);next.setDate(d.getDate()+1);const nextKey=Core.dateKey(next)+'T00:00';
      const hits=shifts.filter(s=>s.start<nextKey&&s.end>day+'T00:00').sort((a,b)=>a.start.localeCompare(b.start));
-     return `<div class="day"><h3>${fmtDate(d)}</h3>${hits.map(s=>`<button class="shift s-${group(s)}" data-shift="${s.id}"><b>${fmtTime(s.start)}â€“${fmtTime(s.end)}</b><div>${esc(st.tab==='clients'?nameG(s.caregiverId):nameC(s.clientId))}</div><small>#${s.id} Â· ${esc(s.status)}${s.completion?' Â· '+(s.completion==='payroll_only'?'Payroll only':'Completed'):''}${st.bad.has(s.id)?' âš ':''}</small></button>`).join('')||'â€”'}</div>`;}).join('');}
+     return `<div class="day"><h3>${fmtDate(d)}</h3>${hits.map(s=>`<button class="shift s-${group(s)}" data-shift="${s.id}"><b>${fmtTime(s.start)}\u2013${fmtTime(s.end)}</b><div>${esc(st.tab==='clients'?nameG(s.caregiverId):nameC(s.clientId))}</div><small>#${s.id} \u00b7 ${esc(s.status)}${s.completion?' \u00b7 '+(s.completion==='payroll_only'?'Payroll only':'Completed'):''}${st.bad.has(s.id)?' \u26a0':''}</small></button>`).join('')||'\u2014'}</div>`;}).join('');}
  $('week').addEventListener('click',e=>{const el=e.target.closest('[data-shift]');if(el)openEdit(+el.dataset.shift);});
  function renderOpen(){const days=weekDays(),end=new Date(days[6]);end.setDate(end.getDate()+1);const lo=Core.dateKey(days[0])+'T00:00',hi=Core.dateKey(end)+'T00:00';
-   $('openWeekLabel').textContent=`${fmtDate(days[0])} â€“ ${fmtDate(days[6])} (Sunâ€“Sat)`;
+   $('openWeekLabel').textContent=`${fmtDate(days[0])} \u2013 ${fmtDate(days[6])} (Sun\u2013Sat)`;
    const q=$('openSearch').value.toLowerCase(),byClient=new Map();
    for(const s of st.view.shifts.values()){
      if(st.view.inactive.has(s.clientId)||s.caregiverId!=null||group(s)==='cancelled'||group(s)!=='open'||s.start>=hi||s.end<=lo||s.clientId==null)continue;
      if(!byClient.has(s.clientId))byClient.set(s.clientId,[]);byClient.get(s.clientId).push(s);
    }
    const clients=[...byClient].map(([id,shifts])=>({p:st.base.clients.get(id),shifts})).filter(({p})=>[p.name,p.id,p.city,p.zip].join(' ').toLowerCase().includes(q)).sort((a,b)=>a.p.name.localeCompare(b.p.name));
-   const count=clients.reduce((n,x)=>n+x.shifts.length,0);$('openCount').textContent=`${clients.length} clients Â· ${count} open shifts`;
+   const count=clients.reduce((n,x)=>n+x.shifts.length,0);$('openCount').textContent=`${clients.length} clients \u00b7 ${count} open shifts`;
    $('openTable').innerHTML=`<thead><tr><th>Client</th>${days.map(d=>`<th>${fmtDate(d)}</th>`).join('')}<th>Total</th></tr></thead><tbody>`+
      clients.map(({p,shifts})=>`<tr><th>${esc(p.name)} <small class="muted">C${p.id}<br>${esc(p.city||'')}</small></th>${days.map(d=>{
        const day=Core.dateKey(d),next=new Date(d);next.setDate(d.getDate()+1);const matches=shifts.filter(s=>s.start<Core.dateKey(next)+'T00:00'&&s.end>day+'T00:00').sort((a,b)=>a.start.localeCompare(b.start));
-       return `<td>${matches.length?`<b>${matches.length} open</b><br>`+matches.map(s=>`<button class="btn" data-shift="${s.id}" title="Edit shift #${s.id}">#${s.id} ${fmtTime(s.start)}â€“${fmtTime(s.end)}</button>`).join('<br>'):'â€”'}</td>`;}).join('')}<td><b>${shifts.length}</b></td></tr>`).join('')+'</tbody>';
+       return `<td>${matches.length?`<b>${matches.length} open</b><br>`+matches.map(s=>`<button class="btn" data-shift="${s.id}" title="Edit shift #${s.id}">#${s.id} ${fmtTime(s.start)}\u2013${fmtTime(s.end)}</button>`).join('<br>'):'\u2014'}</td>`;}).join('')}<td><b>${shifts.length}</b></td></tr>`).join('')+'</tbody>';
  }
  $('openSearch').addEventListener('input',renderOpen);
  $('openTable').addEventListener('click',e=>{const el=e.target.closest('[data-shift]');if(el)openEdit(+el.dataset.shift);});
@@ -204,9 +204,9 @@ if(typeof document!=='undefined')(()=>{
  const LOG_FILTERS={all:null,cancel:['cancel','cancel_caregiver','cancel_client'],time:['shift_time','reschedule'],fill:['assign'],final:['complete','payroll_only']};
  function logShift(c){ // Client name + date/time for the log, rebuilt locally from the uploaded CSV.
    try{
-     if(!c.shiftId)return 'â€”';const base=st.base.shifts.get(c.shiftId);if(!base)return 'Unknown shift';
-     if(c.action==='shift_time')return `${fmtRange(base)} â†’ ${fmtRange({start:Core.addMinutes(base.start,c.startDelta),end:Core.addMinutes(base.end,c.endDelta)})}`;
-     if(c.action==='reschedule')return `${fmtRange(base)} â†’ ${fmtRange(c)}`;
+     if(!c.shiftId)return '\u2014';const base=st.base.shifts.get(c.shiftId);if(!base)return 'Unknown shift';
+     if(c.action==='shift_time')return `${fmtRange(base)} \u2192 ${fmtRange({start:Core.addMinutes(base.start,c.startDelta),end:Core.addMinutes(base.end,c.endDelta)})}`;
+     if(c.action==='reschedule')return `${fmtRange(base)} \u2192 ${fmtRange(c)}`;
      return fmtRange(base);
    }catch(_){return 'Unknown shift';}}
  function renderLog(){const rejects=new Map(st.view.rejected.map(x=>[x.change.changeId,x.reason]));const all=[...st.view.applied,...st.view.rejected.map(x=>x.change)].sort((a,b)=>String(b.ts||'').localeCompare(String(a.ts||'')));
@@ -216,10 +216,10 @@ if(typeof document!=='undefined')(()=>{
  $('logFilter').addEventListener('change',renderLog);
  function conflicts(id,cg,start,end){if(cg==null)return [];return [...st.view.shifts.values()].filter(s=>s.id!==id&&!st.view.inactive.has(s.clientId)&&s.caregiverId===cg&&group(s)!=='cancelled'&&s.start<end&&s.end>start);}
  function warning(){const s=st.view.shifts.get(st.editing);if(!s)return;const cg=$('editCaregiver').value?+$('editCaregiver').value:null,a=$('editStart').value,b=$('editEnd').value;
-   const hits=conflicts(s.id,cg,a,b);$('editWarn').textContent=[!canEdit()?'Connect GitHub and upload the team baseline to edit.':'',a&&b&&b<=a?'End must be after start.':'',hits.length?`âš  Caregiver overlaps ${hits.map(x=>'#'+x.id).join(', ')}`:''].filter(Boolean).join(' ');}
+   const hits=conflicts(s.id,cg,a,b);$('editWarn').textContent=[!canEdit()?'Connect GitHub and upload the team baseline to edit.':'',a&&b&&b<=a?'End must be after start.':'',hits.length?`\u26a0 Caregiver overlaps ${hits.map(x=>'#'+x.id).join(', ')}`:''].filter(Boolean).join(' ');}
  function openEdit(id){const s=st.view.shifts.get(id);if(!s)return;if(st.view.inactive.has(s.clientId)){status('This client is deactivated.');return;}st.editing=id;const cancelled=group(s)==='cancelled',ed=canEdit();
-   $('editTitle').textContent=`Shift #${id} Â· ${nameC(s.clientId)}`;$('editInfo').textContent=`${fmtRange(s)} Â· ${s.status}${s.completion?' Â· '+s.completion:''}`;
-   $('editCaregiver').innerHTML='<option value="">â€” Unassigned â€”</option>'+[...st.base.caregivers.values()].map(g=>`<option value="${g.id}" ${g.id===s.caregiverId?'selected':''}>${esc(g.name)} (CG${g.id})</option>`).join('');
+   $('editTitle').textContent=`Shift #${id} \u00b7 ${nameC(s.clientId)}`;$('editInfo').textContent=`${fmtRange(s)} \u00b7 ${s.status}${s.completion?' \u00b7 '+s.completion:''}`;
+   $('editCaregiver').innerHTML='<option value="">\u2014 Unassigned \u2014</option>'+[...st.base.caregivers.values()].map(g=>`<option value="${g.id}" ${g.id===s.caregiverId?'selected':''}>${esc(g.name)} (CG${g.id})</option>`).join('');
    $('editStart').value=s.start;$('editEnd').value=s.end;
    for(const k of ['editCaregiver','editStart','editEnd'])$(k).disabled=!ed||cancelled;
    $('saveEdit').disabled=!ed||cancelled;
@@ -262,9 +262,9 @@ if(typeof document!=='undefined')(()=>{
    const clients=new Map();for(const s of shifts){const c=st.base.clients.get(s.clientId);if(c)clients.set(c.id,c);}
    const cal=days.map(d=>{const day=Core.dateKey(d)+'T00:00',n=new Date(d);n.setDate(d.getDate()+1);const next=Core.dateKey(n)+'T00:00';
      const list=shifts.filter(s=>s.start<next&&s.end>day);
-     return `<div class="day"><h3>${fmtDate(d)}</h3>${list.map(s=>`<div class="visit"><strong>${fmtTime(s.start)}â€“${fmtTime(s.end)}</strong><div>${esc(shortClient(nameC(s.clientId)))}</div></div>`).join('')||'<p class="none">â€”</p>'}</div>`;}).join('');
+     return `<div class="day"><h3>${fmtDate(d)}</h3>${list.map(s=>`<div class="visit"><strong>${fmtTime(s.start)}\u2013${fmtTime(s.end)}</strong><div>${esc(shortClient(nameC(s.clientId)))}</div></div>`).join('')||'<p class="none">\u2014</p>'}</div>`;}).join('');
    const addrs=[...clients.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(c=>`<div class="addr"><b>${esc(shortClient(c.name))}</b><span>${esc(fullAddress(c)||'Address unavailable')}</span></div>`).join('');
-   const html=`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(cg.name)} â€“ Schedule ${esc(fmtDate(days[0]))}â€“${esc(fmtDate(last))}</title><style>
+   const html=`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(cg.name)} \u2013 Schedule ${esc(fmtDate(days[0]))}\u2013${esc(fmtDate(last))}</title><style>
 @page{size:letter landscape;margin:.4in}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#14283c;margin:0;font-size:10px}
 header{border-bottom:3px solid #0b777c;padding-bottom:8px;margin-bottom:12px}.brand{font-weight:700;color:#19415b;font-size:14px}h1{font-size:19px;margin:6px 0 3px}.meta{font-size:11px}
 .cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}.day{border:1px solid #aabac5;min-height:160px;break-inside:avoid}
@@ -275,9 +275,9 @@ header{border-bottom:3px solid #0b777c;padding-bottom:8px;margin-bottom:12px}.br
 .printbtn{padding:8px 14px;margin-bottom:12px;background:#19415b;color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:13px}
 @media print{.printbtn{display:none}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}@media screen{body{padding:18px;max-width:1150px;margin:auto}}
 </style></head><body><button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
-<header><div class="brand">STONEBRIDGE HOME CARE</div><h1>Caregiver Schedule</h1><div class="meta"><b>Caregiver:</b> ${esc(cg.name)} &nbsp;|&nbsp; <b>Week:</b> ${esc(fmtDate(days[0]))} â€“ ${esc(fmtDate(last))}, ${last.getFullYear()}</div></header>
+<header><div class="brand">STONEBRIDGE HOME CARE</div><h1>Caregiver Schedule</h1><div class="meta"><b>Caregiver:</b> ${esc(cg.name)} &nbsp;|&nbsp; <b>Week:</b> ${esc(fmtDate(days[0]))} \u2013 ${esc(fmtDate(last))}, ${last.getFullYear()}</div></header>
 <div class="cal">${cal}</div><section class="addresses"><h2>Client addresses</h2>${addrs||'<p>No visits scheduled this week.</p>'}</section>
-<div class="footer">Generated ${esc(new Date().toLocaleString())} Â· Schedules can change. Confirm with the office before each visit. Contains confidential client information. Keep secure and dispose of securely.</div></body></html>`;
+<div class="footer">Generated ${esc(new Date().toLocaleString())} \u00b7 Schedules can change. Confirm with the office before each visit. Contains confidential client information. Keep secure and dispose of securely.</div></body></html>`;
    const w=window.open('','_blank');if(!w){status('Pop-up blocked. Allow pop-ups for this site to print schedules.');return;}
    w.document.open();w.document.write(html);w.document.close();w.focus();setTimeout(()=>w.print(),300);
    status('Print preview opened. Choose "Save as PDF" as the printer to save a PDF.');}
