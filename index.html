@@ -8,91 +8,25 @@
   <link rel="stylesheet" href="styles.css">
 
   <style>
-    [hidden] {
-      display: none !important;
-    }
-
-    #openTable td {
-      vertical-align: top;
-      min-width: 100px;
-    }
-
-    #openTable td .btn {
-      font-size: 12px;
-      padding: 3px 5px;
-      margin: 2px 0;
-    }
-
-    #openTable th:first-child {
-      min-width: 160px;
-    }
-
-    .toolbar {
-      flex-wrap: wrap;
-    }
+    [hidden] { display: none !important; }
+    #openTable td { vertical-align: top; min-width: 100px; }
+    #openTable td .btn { font-size: 12px; padding: 3px 5px; margin: 2px 0; }
+    #openTable th:first-child { min-width: 160px; }
+    .toolbar { flex-wrap: wrap; }
 
     /* PRINT SCHEDULE + DEACTIVATE CLIENT */
+    .profile-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    .btn.danger { color: #b42318; border-color: #b42318; }
+    .deactivated { opacity: 0.65; }
+    .notice { color: #b42318; font-weight: 600; }
 
-    .profile-actions {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-top: 12px;
-    }
-
-    .btn.danger {
-      color: #b42318;
-      border-color: #b42318;
-    }
-
-    .deactivated {
-      opacity: 0.65;
-    }
-
-    .notice {
-      color: #b42318;
-      font-weight: 600;
-    }
-
-    /* Fix Show Deactivated Clients checkbox layout */
-
-    #deactivatedFilter {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      width: 100%;
-      padding: 10px 4px;
-      margin-bottom: 8px;
-      white-space: nowrap;
-      font-size: 13px;
-      color: #475569;
-      cursor: pointer;
-    }
-
-    #deactivatedFilter input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
-      min-width: 16px;
-      margin: 0;
-      flex-shrink: 0;
-      cursor: pointer;
-    }
+    /* Show Deactivated Clients checkbox layout */
+    #deactivatedFilter { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 4px; margin-bottom: 8px; white-space: nowrap; font-size: 13px; color: #475569; cursor: pointer; }
+    #deactivatedFilter input[type="checkbox"] { width: 16px; height: 16px; min-width: 16px; margin: 0; flex-shrink: 0; cursor: pointer; }
 
     /* CHANGE LOG FILTER */
-
-    .log-toolbar {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding: 12px 16px;
-    }
-
-    .log-toolbar select {
-      padding: 6px 8px;
-      border-radius: 6px;
-      font: inherit;
-    }
+    .log-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; }
+    .log-toolbar select { padding: 6px 8px; border-radius: 6px; font: inherit; }
   </style>
 </head>
 
@@ -100,176 +34,71 @@
 
 <header class="topbar">
   <div class="brand">Stonebridge Scheduler</div>
-
   <div class="topactions">
-    <label class="btn primary" for="csvInput">
-      Upload schedule CSV
-    </label>
-
-    <input
-      id="csvInput"
-      type="file"
-      accept=".csv,text/csv"
-      hidden
-    >
-
-    <button id="syncBtn" class="btn" disabled>
-      Sync
-    </button>
-
-    <button id="connectBtn" class="btn">
-      Connect GitHub
-    </button>
+    <label class="btn primary" for="csvInput">Upload schedule CSV</label>
+    <input id="csvInput" type="file" accept=".csv,text/csv" hidden>
+    <button id="syncBtn" class="btn" disabled>Sync</button>
+    <button id="connectBtn" class="btn">Connect GitHub</button>
   </div>
 </header>
 
-<div
-  id="statusBar"
-  class="statusbar"
-  aria-live="polite">
-</div>
-
+<div id="statusBar" class="statusbar" aria-live="polite"></div>
 <div id="banner" class="banner" hidden></div>
 
 <main id="empty" class="empty">
   <h1>Upload the team schedule CSV to begin</h1>
-
-  <p>
-    Client and caregiver details stay in this browser tab.
-    GitHub stores only coded edits.
-    Do not commit the CSV to your repository.
-  </p>
+  <p>Client and caregiver details stay in this browser tab. GitHub stores only coded edits. Do not commit the CSV to your repository.</p>
 </main>
 
 <main id="app" hidden>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="clients">
-      Clients
-    </button>
-
-    <button class="tab" data-tab="caregivers">
-      Caregivers
-    </button>
-
-    <button class="tab" data-tab="open">
-      Open Shifts
-    </button>
-
-    <button class="tab" data-tab="log">
-      Change Log
-    </button>
+    <button class="tab active" data-tab="clients">Clients</button>
+    <button class="tab" data-tab="caregivers">Caregivers</button>
+    <button class="tab" data-tab="open">Open Shifts</button>
+    <button class="tab" data-tab="log">Change Log</button>
   </nav>
 
   <!-- CLIENTS AND CAREGIVERS -->
-
   <section id="peopleView" class="split">
-
     <aside class="list">
-
-      <input
-        id="search"
-        type="search"
-        placeholder="Search names, IDs, city…"
-      >
-
-      <!-- SHOW DEACTIVATED CLIENTS (Clients tab only) -->
-
+      <input id="search" type="search" placeholder="Search names, IDs, city&#8230;">
       <label class="chk" id="deactivatedFilter">
-        <input
-          id="showDeactivated"
-          type="checkbox">
+        <input id="showDeactivated" type="checkbox">
         Show deactivated clients
       </label>
-
       <ul id="peopleList"></ul>
-
     </aside>
-
     <section class="detail">
-
       <div id="profile"></div>
-
       <div class="weeknav">
-
-        <button id="prevWeek" class="btn">
-          ◀ Prev
-        </button>
-
-        <button id="thisWeek" class="btn">
-          This week
-        </button>
-
-        <button id="nextWeek" class="btn">
-          Next ▶
-        </button>
-
-        <span
-          id="weekLabel"
-          class="weeklabel">
-        </span>
-
-        <label class="chk">
-          <input
-            id="showCancelled"
-            type="checkbox">
-          Show cancelled
-        </label>
-
+        <button id="prevWeek" class="btn">&#9664; Prev</button>
+        <button id="thisWeek" class="btn">This week</button>
+        <button id="nextWeek" class="btn">Next &#9654;</button>
+        <span id="weekLabel" class="weeklabel"></span>
+        <label class="chk"><input id="showCancelled" type="checkbox"> Show cancelled</label>
       </div>
-
       <div id="week" class="week"></div>
-
     </section>
-
   </section>
 
   <!-- COMPACT OPEN SHIFTS VIEW -->
-
   <section id="openView" hidden>
-
     <div class="toolbar">
-
-      <input
-        id="openSearch"
-        type="search"
-        placeholder="Filter client, city, ID…"
-      >
-
-      <button id="openPrev" class="btn">
-        ◀ Prev
-      </button>
-
-      <button id="openToday" class="btn">
-        This week
-      </button>
-
-      <button id="openNext" class="btn">
-        Next ▶
-      </button>
-
+      <input id="openSearch" type="search" placeholder="Filter client, city, ID&#8230;">
+      <button id="openPrev" class="btn">&#9664; Prev</button>
+      <button id="openToday" class="btn">This week</button>
+      <button id="openNext" class="btn">Next &#9654;</button>
       <strong id="openWeekLabel"></strong>
-
       <span id="openCount"></span>
-
     </div>
-
-    <div class="tablewrap">
-
-      <table id="openTable"></table>
-
-    </div>
-
+    <div class="tablewrap"><table id="openTable"></table></div>
   </section>
 
   <!-- CHANGE LOG -->
-
   <section id="logView" hidden>
-
     <div class="log-toolbar">
-
       <label for="logFilter"><b>Show:</b></label>
-
       <select id="logFilter">
         <option value="all">All changes</option>
         <option value="cancel">Cancellations</option>
@@ -277,241 +106,67 @@
         <option value="fill">Fills entered</option>
         <option value="final">Finalized (completed / payroll only)</option>
       </select>
-
       <span id="logCount" class="muted"></span>
-
     </div>
-
-    <div class="tablewrap">
-
-      <table id="logTable"></table>
-
-    </div>
-
+    <div class="tablewrap"><table id="logTable"></table></div>
   </section>
 
 </main>
 
 <!-- SHIFT EDITING WINDOW -->
-
 <dialog id="editDlg">
-
   <form id="editForm">
-
     <h2 id="editTitle"></h2>
-
-    <div
-      id="editInfo"
-      class="muted">
-    </div>
-
-    <!-- CAREGIVER ASSIGNMENT -->
-
-    <label>
-      Caregiver
-
-      <select id="editCaregiver"></select>
-
-    </label>
-
-    <!-- SHIFT TIMES -->
-
+    <div id="editInfo" class="muted"></div>
+    <label>Caregiver <select id="editCaregiver"></select></label>
     <div class="row2">
-
-      <label>
-        Start
-
-        <input
-          id="editStart"
-          type="datetime-local"
-          required>
-      </label>
-
-      <label>
-        End
-
-        <input
-          id="editEnd"
-          type="datetime-local"
-          required>
-      </label>
-
+      <label>Start <input id="editStart" type="datetime-local" required></label>
+      <label>End <input id="editEnd" type="datetime-local" required></label>
     </div>
-
-    <div
-      id="editWarn"
-      class="warn"
-      aria-live="polite">
-    </div>
-
-    <!-- SHIFT HISTORY -->
-
-    <details>
-
-      <summary>Shift history</summary>
-
-      <ul id="editHistory"></ul>
-
-    </details>
-
-    <!-- CANCELLATION TRACKING -->
-
+    <div id="editWarn" class="warn" aria-live="polite"></div>
+    <details><summary>Shift history</summary><ul id="editHistory"></ul></details>
     <div class="dlgactions">
-
-      <label>
-        Cancellation reason
-
+      <label>Cancellation reason
         <select id="cancelReason">
-
-          <option value="">
-            Choose a reason…
-          </option>
-
-          <option value="cancel_caregiver">
-            Cancelled by caregiver
-          </option>
-
-          <option value="cancel_client">
-            Cancelled by client
-          </option>
-
-          <option value="cancel">
-            Cancelled by office (unstaffed)
-          </option>
-
+          <option value="">Choose a reason&#8230;</option>
+          <option value="cancel_caregiver">Cancelled by caregiver</option>
+          <option value="cancel_client">Cancelled by client</option>
+          <option value="cancel">Cancelled by office (unstaffed)</option>
         </select>
-
       </label>
-
-      <button
-        id="cancelShiftBtn"
-        type="button"
-        class="btn danger">
-        Cancel shift
-      </button>
-
-      <button
-        id="restoreShiftBtn"
-        type="button"
-        class="btn">
-        Restore
-      </button>
-
+      <button id="cancelShiftBtn" type="button" class="btn danger">Cancel shift</button>
+      <button id="restoreShiftBtn" type="button" class="btn">Restore</button>
     </div>
-
-    <!-- SHIFT COMPLETION TRACKING -->
-
     <div class="dlgactions">
-
-      <button
-        id="completeShiftBtn"
-        type="button"
-        class="btn">
-        ✓ Completed
-      </button>
-
-      <button
-        id="payrollOnlyBtn"
-        type="button"
-        class="btn">
-        Payroll only / no billing
-      </button>
-
-      <button
-        id="clearCompletionBtn"
-        type="button"
-        class="btn">
-        Clear completion
-      </button>
-
+      <button id="completeShiftBtn" type="button" class="btn">&#10003; Completed</button>
+      <button id="payrollOnlyBtn" type="button" class="btn">Payroll only / no billing</button>
+      <button id="clearCompletionBtn" type="button" class="btn">Clear completion</button>
     </div>
-
-    <!-- SAVE / CLOSE -->
-
     <div class="dlgactions">
-
       <span class="grow"></span>
-
-      <button
-        id="closeEdit"
-        type="button"
-        class="btn">
-        Close
-      </button>
-
-      <button
-        id="saveEdit"
-        type="submit"
-        class="btn primary">
-        Save assignment/time
-      </button>
-
+      <button id="closeEdit" type="button" class="btn">Close</button>
+      <button id="saveEdit" type="submit" class="btn primary">Save assignment/time</button>
     </div>
-
   </form>
-
 </dialog>
 
 <!-- GITHUB CONNECTION WINDOW -->
-
 <dialog id="connectDlg">
-
   <form id="connectForm">
-
     <h2>Connect GitHub</h2>
-
-    <p class="muted">
-      Use a fine-grained token with Contents:
-      Read and write on this repository only.
-      The token stays in this tab.
-    </p>
-
-    <label>
-      Token
-
-      <input
-        id="tokenInput"
-        type="password"
-        autocomplete="off"
-        required>
-    </label>
-
-    <div
-      id="connectMsg"
-      class="warn">
-    </div>
-
+    <p class="muted">Use a fine-grained token with Contents: Read and write on this repository only. The token stays in this tab.</p>
+    <label>Token <input id="tokenInput" type="password" autocomplete="off" required></label>
+    <div id="connectMsg" class="warn"></div>
     <div class="dlgactions">
-
-      <button
-        id="disconnectBtn"
-        class="btn"
-        type="button">
-        Disconnect
-      </button>
-
+      <button id="disconnectBtn" class="btn" type="button">Disconnect</button>
       <span class="grow"></span>
-
-      <button
-        id="closeConnect"
-        class="btn"
-        type="button">
-        Close
-      </button>
-
-      <button
-        class="btn primary"
-        type="submit">
-        Connect
-      </button>
-
+      <button id="closeConnect" class="btn" type="button">Close</button>
+      <button class="btn primary" type="submit">Connect</button>
     </div>
-
   </form>
-
 </dialog>
 
-<script src="app.js"></script>
+<script src="app.js" charset="utf-8"></script>
 
 </body>
 </html>
